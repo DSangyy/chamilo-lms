@@ -12,6 +12,7 @@ use Chamilo\CoreBundle\Entity\User;
 use Chamilo\CoreBundle\Entity\UserAuthSource;
 use Chamilo\CoreBundle\Helpers\AccessUrlHelper;
 use Chamilo\CoreBundle\Helpers\AuthenticationConfigHelper;
+use Chamilo\CoreBundle\Helpers\LanguageHelper;
 use Chamilo\CoreBundle\Repository\ExtraFieldRepository;
 use Chamilo\CoreBundle\Repository\ExtraFieldValuesRepository;
 use Chamilo\CoreBundle\Repository\Node\AccessUrlRepository;
@@ -45,6 +46,7 @@ class GenericAuthenticator extends AbstractAuthenticator
         AuthenticationConfigHelper $authenticationConfigHelper,
         AccessUrlHelper $urlHelper,
         EntityManagerInterface $entityManager,
+        LanguageHelper $languageHelper,
         LoggerInterface $logger,
         protected readonly ExtraFieldRepository $extraFieldRepository,
         protected readonly ExtraFieldValuesRepository $extraFieldValuesRepository,
@@ -57,6 +59,7 @@ class GenericAuthenticator extends AbstractAuthenticator
             $authenticationConfigHelper,
             $urlHelper,
             $entityManager,
+            $languageHelper,
             $logger,
         );
     }
@@ -125,6 +128,7 @@ class GenericAuthenticator extends AbstractAuthenticator
                     ->setUsername($username)
                     ->setPlainPassword(bin2hex(random_bytes(32)))
                     ->setStatus(STUDENT)
+                    ->setLocale($this->languageHelper->getPlatformDefaultIso())
                     ->setCreatorId($this->userRepository->getRootUser()->getId())
                 ;
             }

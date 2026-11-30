@@ -51,6 +51,7 @@ class KeycloakAuthenticator extends AbstractAuthenticator
                 UserAuthSource::KEYCLOAK,
                 $this->accessUrlHelper->getCurrent()
             )
+            ->setLocale($this->languageHelper->getPlatformDefaultIso())
             ->setRoleFromStatus(STUDENT)
         ;
 

@@ -10,6 +10,7 @@ use Chamilo\CoreBundle\Entity\User;
 use Chamilo\CoreBundle\Entity\UserAuthSource;
 use Chamilo\CoreBundle\Helpers\AccessUrlHelper;
 use Chamilo\CoreBundle\Helpers\AuthenticationConfigHelper;
+use Chamilo\CoreBundle\Helpers\LanguageHelper;
 use Chamilo\CoreBundle\Repository\Node\UserRepository;
 use Chamilo\CoreBundle\Security\Badge\OAuth2Badge;
 use Cocur\Slugify\SlugifyInterface;
@@ -33,6 +34,7 @@ class FacebookAuthenticator extends AbstractAuthenticator
         AuthenticationConfigHelper $authenticationConfigHelper,
         AccessUrlHelper $urlHelper,
         EntityManagerInterface $entityManager,
+        LanguageHelper $languageHelper,
         LoggerInterface $logger,
         protected readonly SlugifyInterface $slugify,
     ) {
@@ -43,6 +45,7 @@ class FacebookAuthenticator extends AbstractAuthenticator
             $authenticationConfigHelper,
             $urlHelper,
             $entityManager,
+            $languageHelper,
             $logger,
         );
     }
@@ -77,6 +80,7 @@ class FacebookAuthenticator extends AbstractAuthenticator
                 UserAuthSource::FACEBOOK,
                 $this->accessUrlHelper->getCurrent()
             )
+            ->setLocale($this->languageHelper->getPlatformDefaultIso())
             ->setRoleFromStatus(STUDENT)
         ;
 

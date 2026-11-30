@@ -45,6 +45,7 @@ class AzureAuthenticator extends AbstractAuthenticator
             $authenticationConfigHelper,
             $urlHelper,
             $entityManager,
+            null,
             $logger,
         );
     }

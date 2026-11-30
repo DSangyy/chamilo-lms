@@ -9,6 +9,7 @@ namespace Chamilo\CoreBundle\Security\Authenticator\OAuth2;
 use Chamilo\CoreBundle\Entity\User;
 use Chamilo\CoreBundle\Helpers\AccessUrlHelper;
 use Chamilo\CoreBundle\Helpers\AuthenticationConfigHelper;
+use Chamilo\CoreBundle\Helpers\LanguageHelper;
 use Chamilo\CoreBundle\Repository\Node\UserRepository;
 use Doctrine\ORM\EntityManagerInterface;
 use InvalidArgumentException;
@@ -46,6 +47,7 @@ abstract class AbstractAuthenticator extends OAuth2Authenticator implements Auth
         protected readonly AuthenticationConfigHelper $authenticationConfigHelper,
         protected readonly AccessUrlHelper $accessUrlHelper,
         protected readonly EntityManagerInterface $entityManager,
+        protected readonly ?LanguageHelper $languageHelper,
         protected readonly LoggerInterface $logger,
     ) {
         $this->client = $this->clientRegistry->getClient($this->providerName);
