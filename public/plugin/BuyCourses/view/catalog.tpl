@@ -28,8 +28,8 @@
 
 <style>
     .bc-translated-html p {margin: 0 0 0.5rem;}
-    .bc-translated-html ul {margin: 0.5rem 0 0.5rem 1.25rem; padding-left: 1.25rem; list-style: disc;}
-    .bc-translated-html ol {margin: 0.5rem 0 0.5rem 1.25rem; padding-left: 1.25rem; list-style: decimal;}
+    .bc-translated-html ul {margin-block: 0.5rem; margin-inline: 1.25rem 0; padding-inline-start: 1.25rem; list-style: disc;}
+    .bc-translated-html ol {margin-block: 0.5rem; margin-inline: 1.25rem 0; padding-inline-start: 1.25rem; list-style: decimal;}
     .bc-translated-html li {margin: 0.2rem 0;}
 </style>
 
@@ -63,7 +63,7 @@
                         href="{{ back_url }}"
                         class="inline-flex items-center justify-center gap-2 rounded-xl border border-gray-25 bg-white px-4 py-2.5 text-sm font-semibold text-gray-90 transition hover:border-primary/30 hover:text-primary focus:outline-none focus:ring-2 focus:ring-primary/20 focus:ring-offset-2"
                     >
-                        <em class="mdi mdi-arrow-left"></em>
+                        <em class="mdi mdi-arrow-left rtl:rotate-180"></em>
                         {{ 'Back'|get_lang }}
                     </a>
                 </div>
@@ -237,7 +237,10 @@
 
                                 <div class="space-y-4 p-5">
                                     <div class="space-y-2">
-                                        <h3 class="line-clamp-2 text-lg font-semibold text-gray-90">
+                                        <h3
+                                            class="line-clamp-2 text-lg font-semibold text-gray-90"
+                                            dir="auto"
+                                        >
                                             <a
                                                 class="ajax transition hover:text-primary"
                                                 href="{{ course_description_url }}"
@@ -270,9 +273,12 @@
                                         {% endif %}
                                     </div>
 
-                                    <div class="flex items-center justify-between gap-4">
+                                    <div class="flex items-center justify-left gap-4">
                                         <span class="inline-flex items-center rounded-full bg-primary px-3 py-1 text-sm font-semibold text-white">
                                             {{ course.item.total_price_formatted }}
+                                        </span>
+                                        <span class="inline-flex items-center px-3 py-1 text-sm font-semibold text-gray-50">
+                                            <s>{{ course.item.old_price_formatted }}</s>
                                         </span>
                                     </div>
 
@@ -285,6 +291,15 @@
                                         <div class="rounded-2xl border border-info/20 bg-support-2 px-4 py-3 text-sm text-gray-90">
                                             {{ 'WaitingToReceiveThePayment'|get_plugin_lang('BuyCoursesPlugin') }}
                                         </div>
+                                        </a>
+
+                                        <a
+                                                class="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-danger px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:opacity-90 focus:outline-none focus:ring-2 focus:ring-success/30 focus:ring-offset-2"
+                                                href="{{ url('index') ~ 'plugin/BuyCourses/src/' ~ 'cancel_pending_payment.php' ~ '?' ~ {'i': course.id, 't': 1}|url_encode }}"
+                                        >
+                                            <em class="mdi mdi-cart-outline"></em>
+                                            {{ 'CancelOrder'|get_plugin_lang('BuyCoursesPlugin') }}
+                                        </a>
                                     {% else %}
                                         <div class="flex flex-col gap-3">
                                             <a
@@ -350,7 +365,10 @@
 
                                 <div class="space-y-4 p-5">
                                     <div class="space-y-2">
-                                        <h3 class="text-lg font-semibold text-gray-90">
+                                        <h3
+                                            class="text-lg font-semibold text-gray-90"
+                                            dir="auto"
+                                        >
                                             <a class="transition hover:text-primary" href="{{ url('index') ~ 'session/' ~ session.id ~ '/about/' }}">
                                                 {{ session.title }}
                                             </a>
@@ -480,12 +498,18 @@
 
                                 <div class="space-y-4 p-5">
                                     <div class="space-y-2">
-                                        <h3 class="text-lg font-semibold text-gray-90">
+                                        <h3
+                                            class="text-lg font-semibold text-gray-90"
+                                            dir="auto"
+                                        >
                                             {{ service.name }}
                                         </h3>
                                     </div>
 
-                                    <div class="bc-translated-html text-sm text-gray-50">
+                                    <div
+                                        class="bc-translated-html text-sm text-gray-50"
+                                        dir="auto"
+                                    >
                                         {{ service.description|raw }}
                                     </div>
 
@@ -536,22 +560,22 @@
                                         </a>
 
                                         {% if service.has_blocking_sale|default(false) %}
-                                            <span
-                                                class="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-primary/15 px-4 py-2.5 text-sm font-semibold text-primary"
+                                            <button
+                                                type="button"
+                                                class="inline-flex w-full cursor-not-allowed items-center justify-center gap-2 rounded-xl bg-primary/15 px-4 py-2.5 text-sm font-semibold text-primary opacity-80"
+                                                disabled
                                             >
                                                 <em class="mdi mdi-check-circle"></em>
-                                                {{ 'Already purchased'|get_lang }}
+                                                {{ 'Active'|get_plugin_lang('BuyCoursesPlugin') }}
+                                            </button>
+                                        {% elseif service.has_pending_sale|default(false) %}
+                                            <span
+                                                class="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-warning/15 px-4 py-2.5 text-sm font-semibold text-warning"
+                                            >
+                                                <em class="mdi mdi-clock-outline"></em>
+                                                {{ 'PayoutStatusPending'|get_plugin_lang('BuyCoursesPlugin') }}
                                             </span>
                                         {% else %}
-                                            {% if service.has_pending_sale|default(false) %}
-                                                <span
-                                                    class="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-warning/15 px-4 py-2.5 text-sm font-semibold text-warning"
-                                                >
-                                                    <em class="mdi mdi-clock-outline"></em>
-                                                    {{ 'PayoutStatusPending'|get_plugin_lang('BuyCoursesPlugin') }}
-                                                </span>
-                                            {% endif %}
-
                                             {% set canBuyThisService = service.can_buy is defined ? service.can_buy : can_buy_services|default(false) %}
                                             {% if canBuyThisService %}
                                                 <a
@@ -590,20 +614,7 @@
                 {% endif %}
             {% endif %}
 
-            {% if pagination_pages_count is defined and pagination_pages_count > 1 %}
-                <nav class="flex items-center justify-center gap-2 pt-2">
-                    {% set query = app.request.query.all %}
-                    {% for page in 1..pagination_pages_count %}
-                        {% set pageQuery = query|merge({'page': page}) %}
-                        <a
-                            href="{{ pagination_base_path|default('course_catalog.php') }}?{{ pageQuery|url_encode }}"
-                            class="inline-flex h-10 min-w-[2.5rem] items-center justify-center rounded-xl border px-3 text-sm font-semibold transition {{ page == pagination_current_page ? 'border-primary bg-primary text-white shadow-sm' : 'border-gray-25 bg-white text-gray-90 hover:border-primary/30 hover:text-primary' }}"
-                        >
-                            {{ page }}
-                        </a>
-                    {% endfor %}
-                </nav>
-            {% endif %}
+            {% include 'BuyCourses/view/pagination.tpl' %}
         </section>
     </div>
 </div>

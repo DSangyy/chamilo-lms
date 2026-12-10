@@ -36,7 +36,7 @@
                     href="{{ back_url }}"
                     class="inline-flex items-center justify-center gap-2 rounded-xl border border-gray-25 bg-white px-4 py-2.5 text-sm font-semibold text-gray-90 transition hover:border-primary/30 hover:text-primary focus:outline-none focus:ring-2 focus:ring-primary/20 focus:ring-offset-2"
                 >
-                    <em class="mdi mdi-arrow-left"></em>
+                    <em class="mdi mdi-arrow-left rtl:rotate-180"></em>
                     {{ 'Back'|get_lang }}
                 </a>
             </div>
@@ -94,7 +94,7 @@
 
         <div class="p-6 lg:p-8">
             <form method="post" action="{{ action }}" class="space-y-8" id="buycourses-coupon-form">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token|default('')|e('html_attr') }}">
+                <input type="hidden" name="buycourses_admin_sec_token" value="{{ csrf_token|default('')|e('html_attr') }}">
 
                 {% set couponIdValue = data.id|default(0) %}
                 {% if mode == 'configure' or couponIdValue > 0 %}

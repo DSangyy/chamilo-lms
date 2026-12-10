@@ -7,16 +7,26 @@ use Chamilo\CoreBundle\Entity\AccessUrlRelCourse;
 use Chamilo\CoreBundle\Entity\AccessUrlRelSession;
 use Chamilo\CoreBundle\Entity\Course;
 use Chamilo\CoreBundle\Entity\CourseRelUser;
+use Chamilo\CoreBundle\Entity\ExtraField;
 use Chamilo\CoreBundle\Entity\Session;
 use Chamilo\CoreBundle\Entity\SessionRelCourse;
 use Chamilo\CoreBundle\Entity\SessionRelCourseRelUser;
 use Chamilo\CoreBundle\Entity\User;
 use Chamilo\CoreBundle\Framework\Container;
+use Chamilo\CoreBundle\Helpers\BuyCoursesExpiryHelper;
+use Chamilo\CoreBundle\Helpers\BuyCoursesPurchaseReminderHelper;
 use Chamilo\CourseBundle\Entity\CCourseDescription;
+use Chamilo\CourseBundle\Entity\CCourseSetting;
+use Doctrine\DBAL\ArrayParameterType;
+use Doctrine\ORM\NonUniqueResultException;
 use Doctrine\ORM\Query\Expr\Join;
 use Doctrine\ORM\QueryBuilder;
+use Stripe\Invoice;
+use Stripe\Price;
+use Stripe\Product;
+use Stripe\Stripe;
+use Stripe\Subscription;
 use Symfony\Component\Intl\Currencies;
-use Chamilo\CoreBundle\Entity\ExtraField;
 
 /**
  * Plugin class for the BuyCourses plugin.
@@ -30,8 +40,16 @@ use Chamilo\CoreBundle\Entity\ExtraField;
  */
 class BuyCoursesPlugin extends Plugin
 {
+    /**
+     * @var array<string, bool> Plugin tables found (or not) by hasPluginTable(), per process. Kept as a property rather than
+     *                          a static variable of the method so the tests can empty it once they have installed the schema.
+     */
+    private static array $tableExists = [];
     private string $lastServiceSaleError = '';
     private bool $lastServiceSaleWasReused = false;
+    private bool $stripeInvoiceReadPermissionDenied = false;
+
+    private ?string $translationLanguageOverride = null;
 
     public const TABLE_PAYPAL = 'plugin_buycourses_paypal_account';
     public const TABLE_CURRENCY = 'plugin_buycourses_currency';
@@ -61,7 +79,11 @@ class BuyCoursesPlugin extends Plugin
     public const TABLE_COUPON_SERVICE_SALE = 'plugin_buycourses_coupon_rel_service_sale';
     public const TABLE_COUPON_SUBSCRIPTION_SALE = 'plugin_buycourses_coupon_rel_subscription_sale';
     public const TABLE_STRIPE = 'plugin_buycourses_stripe_account';
+    public const TABLE_BTCPAY = 'plugin_buycourses_btcpay_account';
     public const TABLE_TPV_CECABANK = 'plugin_buycourses_cecabank_account';
+    public const TABLE_REMINDER = 'plugin_buycourses_reminder';
+    public const TABLE_REMINDER_ITEM = 'plugin_buycourses_reminder_rel_item';
+    public const TABLE_REMINDER_SENT = 'plugin_buycourses_reminder_sent';
     public const PRODUCT_TYPE_COURSE = 1;
     public const PRODUCT_TYPE_SESSION = 2;
     public const PRODUCT_TYPE_SERVICE = 3;
@@ -71,6 +93,7 @@ class BuyCoursesPlugin extends Plugin
     public const PAYMENT_TYPE_TPV_REDSYS = 4;
     public const PAYMENT_TYPE_STRIPE = 5;
     public const PAYMENT_TYPE_TPV_CECABANK = 6;
+    public const PAYMENT_TYPE_BTCPAY = 7;
     public const PAYOUT_STATUS_CANCELED = 2;
     public const PAYOUT_STATUS_PENDING = 0;
     public const PAYOUT_STATUS_COMPLETED = 1;
@@ -91,6 +114,9 @@ class BuyCoursesPlugin extends Plugin
     public const SERVICE_RECURRING_PAYMENT_ENABLED = 1;
     public const SERVICE_RECURRING_PAYMENT_SUSPENDED = 2;
     public const SERVICE_RECURRING_PAYMENT_CANCELLED = -1;
+    public const INVOICE_SOURCE_SALE = 0;
+    public const INVOICE_SOURCE_SERVICE = 1;
+    public const INVOICE_SOURCE_SUBSCRIPTION = 2;
 
     public const AUDIT_OBJECT_SERVICE_SALE = 'service_sale';
 
@@ -141,6 +167,7 @@ class BuyCoursesPlugin extends Plugin
     public const AI_COURSE_FEATURE_IMAGE_GENERATOR = 'image_generator';
     public const AI_COURSE_FEATURE_GLOSSARY_TERMS_GENERATOR = 'glossary_terms_generator';
     public const AI_COURSE_FEATURE_COURSE_ANALYSER = 'course_analyser';
+    public const AI_COURSE_FEATURE_TOOLBOX = 'toolbox';
     public const AI_COURSE_FEATURE_VIDEO_GENERATOR = 'video_generator';
 
     /**
@@ -151,7 +178,7 @@ class BuyCoursesPlugin extends Plugin
     public function __construct()
     {
         parent::__construct(
-            '7.5',
+            '7.6',
             '
                 Jose Angel Ruiz - NoSoloRed (original author) <br/>
                 Francis Gonzales and Yannick Warnier - BeezNest (integration) <br/>
@@ -175,10 +202,13 @@ class BuyCoursesPlugin extends Plugin
                 'hide_shopping_cart_from_course_catalogue' => 'boolean',
                 'invoicing_enable' => 'boolean',
                 'tax_enable' => 'boolean',
+                'skip_buyer_taxinfo' => 'boolean',
                 'use_currency_symbol' => 'boolean',
                 'tpv_redsys_enable' => 'boolean',
                 'stripe_enable' => 'boolean',
+                'btcpay_enable' => 'boolean',
                 'cecabank_enable' => 'boolean',
+                'purchase_reminders_enable' => 'boolean',
             ]
         );
     }
@@ -190,9 +220,12 @@ class BuyCoursesPlugin extends Plugin
         return $result ? $result : $result = new self();
     }
 
-
     private function getCurrentLanguageIsoCode(): string
     {
+        if (null !== $this->translationLanguageOverride && '' !== $this->translationLanguageOverride) {
+            return $this->translationLanguageOverride;
+        }
+
         $language = '';
         $userInfo = api_get_user_info();
 
@@ -219,7 +252,22 @@ class BuyCoursesPlugin extends Plugin
         return $this->normalizeServiceTranslationLanguageCode($language) ?: 'en_US';
     }
 
-    public function filterServiceMultilingualHtml(string $html): string
+    public function filterServiceMultilingualHtml(string $html, ?string $preferredLanguage = null): string
+    {
+        $previousLanguageOverride = $this->translationLanguageOverride;
+        if (null !== $preferredLanguage && '' !== trim($preferredLanguage)) {
+            $normalized = $this->normalizeServiceTranslationLanguageCode($preferredLanguage);
+            $this->translationLanguageOverride = '' !== $normalized ? $normalized : $preferredLanguage;
+        }
+
+        try {
+            return $this->doFilterServiceMultilingualHtml($html);
+        } finally {
+            $this->translationLanguageOverride = $previousLanguageOverride;
+        }
+    }
+
+    private function doFilterServiceMultilingualHtml(string $html): string
     {
         if ('' === trim($html) || 'true' !== api_get_setting('editor.translate_html')) {
             return $html;
@@ -229,15 +277,15 @@ class BuyCoursesPlugin extends Plugin
             return Security::remove_XSS($html);
         }
 
-        if (!class_exists(\DOMDocument::class) || !class_exists(\DOMXPath::class)) {
+        if (!class_exists(DOMDocument::class) || !class_exists(DOMXPath::class)) {
             return $this->filterServiceMultilingualHtmlWithRegex($html);
         }
 
-        $document = new \DOMDocument('1.0', 'UTF-8');
+        $document = new DOMDocument('1.0', 'UTF-8');
         $previousUseInternalErrors = libxml_use_internal_errors(true);
         $loaded = $document->loadHTML(
             '<?xml encoding="UTF-8"><div id="buycourses-translation-root">'.$html.'</div>',
-            LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD
+            \LIBXML_HTML_NOIMPLIED | \LIBXML_HTML_NODEFDTD
         );
         libxml_clear_errors();
         libxml_use_internal_errors($previousUseInternalErrors);
@@ -246,7 +294,7 @@ class BuyCoursesPlugin extends Plugin
             return $this->filterServiceMultilingualHtmlWithRegex($html);
         }
 
-        $xpath = new \DOMXPath($document);
+        $xpath = new DOMXPath($document);
         $nodes = $xpath->query('//*[@lang and contains(concat(" ", normalize-space(@class), " "), " mce-translatehtml ")]');
 
         if (false === $nodes || 0 === $nodes->length) {
@@ -256,7 +304,7 @@ class BuyCoursesPlugin extends Plugin
         $availableLanguages = [];
 
         foreach ($nodes as $node) {
-            if (!$node instanceof \DOMElement) {
+            if (!$node instanceof DOMElement) {
                 continue;
             }
 
@@ -271,7 +319,7 @@ class BuyCoursesPlugin extends Plugin
         for ($i = $nodes->length - 1; $i >= 0; $i--) {
             $node = $nodes->item($i);
 
-            if (!$node instanceof \DOMElement || null === $node->parentNode) {
+            if (!$node instanceof DOMElement || null === $node->parentNode) {
                 continue;
             }
 
@@ -279,6 +327,7 @@ class BuyCoursesPlugin extends Plugin
 
             if ($nodeLanguage !== $targetLanguage) {
                 $node->parentNode->removeChild($node);
+
                 continue;
             }
 
@@ -292,7 +341,7 @@ class BuyCoursesPlugin extends Plugin
         $this->removeEmptyServiceTranslationNodes($xpath);
 
         $root = $xpath->query('//*[@id="buycourses-translation-root"]')->item(0);
-        if (!$root instanceof \DOMElement) {
+        if (!$root instanceof DOMElement) {
             return $this->filterServiceMultilingualHtmlWithRegex($html);
         }
 
@@ -354,7 +403,7 @@ class BuyCoursesPlugin extends Plugin
         return strtolower(strtok(str_replace('-', '_', $language), '_') ?: $language);
     }
 
-    private function removeEmptyServiceTranslationNodes(\DOMXPath $xpath): void
+    private function removeEmptyServiceTranslationNodes(DOMXPath $xpath): void
     {
         $emptyNodes = $xpath->query(
             '//*[self::p or self::div][not(@id="buycourses-translation-root") and not(.//img) and not(.//video) and not(.//audio) and not(.//iframe) and not(.//table) and not(.//ul) and not(.//ol) and normalize-space(.) = ""]'
@@ -376,7 +425,7 @@ class BuyCoursesPlugin extends Plugin
     {
         $pattern = '/<(?P<tag>div|section|article|p|span)\b(?=[^>]*\blang\s*=\s*(["\'])([a-z]{2}(?:[-_][a-z]{2})?)\2)(?=[^>]*\bclass\s*=\s*(["\'])[^"\']*\bmce-translatehtml\b[^"\']*\4)[^>]*>(?P<content>.*?)<\/\k<tag>>/is';
 
-        if (!preg_match_all($pattern, $html, $matches, PREG_SET_ORDER)) {
+        if (!preg_match_all($pattern, $html, $matches, \PREG_SET_ORDER)) {
             return Security::remove_XSS($html);
         }
 
@@ -430,7 +479,7 @@ class BuyCoursesPlugin extends Plugin
         if (function_exists('api_html_entity_decode')) {
             $text = api_html_entity_decode($text);
         } else {
-            $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+            $text = html_entity_decode($text, \ENT_QUOTES | \ENT_HTML5, 'UTF-8');
         }
 
         return trim((string) preg_replace('/\s+/u', ' ', $text));
@@ -470,7 +519,11 @@ class BuyCoursesPlugin extends Plugin
             self::TABLE_COUPON_SERVICE_SALE,
             self::TABLE_COUPON_SUBSCRIPTION_SALE,
             self::TABLE_STRIPE,
+            self::TABLE_BTCPAY,
             self::TABLE_TPV_CECABANK,
+            self::TABLE_REMINDER,
+            self::TABLE_REMINDER_ITEM,
+            self::TABLE_REMINDER_SENT,
         ];
     }
 
@@ -487,19 +540,17 @@ class BuyCoursesPlugin extends Plugin
 
     private function hasPluginTable(string $table): bool
     {
-        static $tableExists = [];
-
         $tableName = Database::get_main_table($table);
-        if (isset($tableExists[$tableName])) {
-            return $tableExists[$tableName];
+        if (isset(self::$tableExists[$tableName])) {
+            return self::$tableExists[$tableName];
         }
 
         $tableLike = Database::escape_string(addcslashes($tableName, '\_%'));
         $result = Database::query("SHOW TABLES LIKE '$tableLike'");
 
-        $tableExists[$tableName] = false !== $result && Database::num_rows($result) > 0;
+        self::$tableExists[$tableName] = false !== $result && Database::num_rows($result) > 0;
 
-        return $tableExists[$tableName];
+        return self::$tableExists[$tableName];
     }
 
     // Public because BuyCoursesCourseDeletedEventSubscriber checks it too
@@ -527,13 +578,21 @@ class BuyCoursesPlugin extends Plugin
      */
     public function isEnabled(): bool
     {
-        return $this->get('paypal_enable') || $this->get('transfer_enable') || $this->get('culqi_enable') || $this->get('stripe_enable') || $this->get('cecabank_enable');
+        // Settings are strings: 'false' is truthy, so only 'true' (or a real true) switches a method on.
+        foreach (['paypal_enable', 'transfer_enable', 'culqi_enable', 'stripe_enable', 'cecabank_enable', 'btcpay_enable'] as $method) {
+            $value = $this->get($method);
+            if (true === $value || 'true' === $value) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
      * This method creates the tables required to this plugin.
      *
-     * @throws \Doctrine\DBAL\Exception
+     * @throws Doctrine\DBAL\Exception
      */
     public function install(): void
     {
@@ -605,11 +664,11 @@ class BuyCoursesPlugin extends Plugin
         $sellerVatColumns = [
             'seller_country' => 'VARCHAR(2) DEFAULT NULL',
             'seller_postcode' => 'VARCHAR(32) DEFAULT NULL',
-            'seller_vat_number' => 'VARCHAR(64) DEFAULT NULL',
+            'seller_vat_number' => 'VARCHAR(255) DEFAULT NULL',
             'seller_vat_registered' => 'TINYINT(1) NOT NULL DEFAULT 0',
             'seller_annual_eu_tbe_turnover' => 'DECIMAL(12,2) NOT NULL DEFAULT 0.00',
             'vat_geoip_provider' => "VARCHAR(32) NOT NULL DEFAULT 'none'",
-            'vat_maxmind_account_id' => 'VARCHAR(64) DEFAULT NULL',
+            'vat_maxmind_account_id' => 'VARCHAR(255) DEFAULT NULL',
             'vat_maxmind_license_key' => 'VARCHAR(255) DEFAULT NULL',
         ];
 
@@ -755,6 +814,7 @@ class BuyCoursesPlugin extends Plugin
             'gateway_checkout_session_id' => 'VARCHAR(255) DEFAULT NULL',
             'gateway_subscription_id' => 'VARCHAR(255) DEFAULT NULL',
             'gateway_last_event_id' => 'VARCHAR(255) DEFAULT NULL',
+            'gateway_transaction_id' => 'VARCHAR(255) DEFAULT NULL',
         ];
 
         foreach ($recurringServiceSaleColumns as $field => $definition) {
@@ -790,11 +850,11 @@ class BuyCoursesPlugin extends Plugin
             'buyer_postcode' => 'VARCHAR(32) DEFAULT NULL',
             'buyer_ip' => 'VARCHAR(45) DEFAULT NULL',
             'buyer_ip_country' => 'VARCHAR(2) DEFAULT NULL',
-            'buyer_vat_number' => 'VARCHAR(64) DEFAULT NULL',
+            'buyer_vat_number' => 'VARCHAR(255) DEFAULT NULL',
             'buyer_vat_valid' => 'TINYINT(1) DEFAULT NULL',
             'buyer_business_name' => 'VARCHAR(255) DEFAULT NULL',
             'buyer_business_address' => 'TEXT DEFAULT NULL',
-            'vat_treatment' => 'VARCHAR(128) DEFAULT NULL',
+            'vat_treatment' => 'VARCHAR(255) DEFAULT NULL',
             'vat_rate' => 'DECIMAL(5,2) DEFAULT NULL',
             'vat_evidence_json' => 'LONGTEXT DEFAULT NULL',
         ];
@@ -1019,6 +1079,27 @@ class BuyCoursesPlugin extends Plugin
             ]);
         }
 
+        $table = Database::get_main_table(self::TABLE_BTCPAY);
+        $sql = "CREATE TABLE IF NOT EXISTS $table (
+            id int unsigned NOT NULL AUTO_INCREMENT,
+            server_url varchar(2048) NOT NULL,
+            store_id varchar(255) NOT NULL,
+            api_key varchar(512) NOT NULL,
+            webhook_secret varchar(255) NOT NULL,
+            PRIMARY KEY (id)
+        )";
+        Database::query($sql);
+
+        $res = Database::query("SELECT id FROM $table LIMIT 1");
+        if (0 === Database::num_rows($res)) {
+            Database::insert($table, [
+                'server_url' => '',
+                'store_id' => '',
+                'api_key' => '',
+                'webhook_secret' => '',
+            ]);
+        }
+
         $table = Database::get_main_table(self::TABLE_TPV_CECABANK);
         $sql = "CREATE TABLE IF NOT EXISTS $table (
             id int unsigned NOT NULL AUTO_INCREMENT,
@@ -1035,6 +1116,7 @@ class BuyCoursesPlugin extends Plugin
         Database::query($sql);
 
         $this->ensureAuditTable();
+        $this->ensurePurchaseReminderInfrastructure();
 
         Display::addFlash(
             Display::return_message(
@@ -1050,6 +1132,36 @@ class BuyCoursesPlugin extends Plugin
         $table = Database::get_main_table(self::TABLE_CURRENCY);
         Database::query("ALTER TABLE $table CHANGE iso_code iso_code VARCHAR(4) NOT NULL");
 
+        // The subscription amounts were created as DECIMAL(10,0), which rounded every price to a whole unit.
+        $moneyColumns = [
+            self::TABLE_SUBSCRIPTION => ['price' => 'NOT NULL'],
+            self::TABLE_SUBSCRIPTION_SALE => [
+                'price' => 'NOT NULL',
+                'price_without_tax' => 'NULL',
+                'tax_amount' => 'NULL',
+                'price_without_discount' => 'NOT NULL',
+                'discount_amount' => 'NOT NULL',
+            ],
+        ];
+
+        foreach ($moneyColumns as $tableName => $columns) {
+            $moneyTable = Database::get_main_table($tableName);
+            foreach ($columns as $field => $nullability) {
+                $res = Database::query("SHOW COLUMNS FROM $moneyTable WHERE Field = '$field'");
+                $column = $res ? Database::fetch_assoc($res) : false;
+                if (is_array($column) && 'decimal(10,0)' === strtolower((string) $column['Type'])) {
+                    Database::query("ALTER TABLE $moneyTable MODIFY $field DECIMAL(10,2) $nullability");
+                }
+            }
+        }
+
+        // The amount of a coupon was created as an INT, which rounded 7.50 to 8 (and a 7.5% coupon to 8%).
+        $couponTable = Database::get_main_table(self::TABLE_COUPON);
+        $res = Database::query("SHOW COLUMNS FROM $couponTable WHERE Field = 'discount_amount'");
+        $column = $res ? Database::fetch_assoc($res) : false;
+        if (is_array($column) && str_starts_with(strtolower((string) $column['Type']), 'int')) {
+            Database::query("ALTER TABLE $couponTable MODIFY discount_amount DECIMAL(10,2) NOT NULL");
+        }
     }
 
     private function ensureAuditTable(): void
@@ -1081,7 +1193,8 @@ class BuyCoursesPlugin extends Plugin
         array $data = [],
         ?int $subjectUserId = null,
         ?string $source = null,
-        ?string $ipAddress = null
+        ?string $ipAddress = null,
+        ?string $createdAt = null
     ): bool {
         $action = trim($action);
         $objectType = trim($objectType);
@@ -1093,6 +1206,8 @@ class BuyCoursesPlugin extends Plugin
         if (null === $subjectUserId) {
             $currentUserId = api_get_user_id();
             $subjectUserId = $currentUserId > 0 ? $currentUserId : null;
+        } elseif ($subjectUserId <= 0) {
+            $subjectUserId = null;
         }
 
         if (null === $source || '' === trim($source)) {
@@ -1125,10 +1240,18 @@ class BuyCoursesPlugin extends Plugin
             try {
                 $dataJson = json_encode(
                     $data,
-                    JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+                    \JSON_THROW_ON_ERROR | \JSON_UNESCAPED_UNICODE | \JSON_UNESCAPED_SLASHES
                 );
             } catch (JsonException $exception) {
                 error_log('[BuyCourses][Audit] Could not encode audit data: '.$exception->getMessage());
+            }
+        }
+
+        $auditCreatedAt = api_get_utc_datetime();
+        if (null !== $createdAt && '' !== trim($createdAt)) {
+            $createdAtTimestamp = strtotime($createdAt);
+            if (false !== $createdAtTimestamp) {
+                $auditCreatedAt = gmdate('Y-m-d H:i:s', $createdAtTimestamp);
             }
         }
 
@@ -1140,7 +1263,7 @@ class BuyCoursesPlugin extends Plugin
                 'object_type' => mb_substr($objectType, 0, 64),
                 'object_id' => $objectId,
                 'source' => mb_substr($source, 0, 32),
-                'created_at' => api_get_utc_datetime(),
+                'created_at' => $auditCreatedAt,
                 'ip_address' => '' !== trim((string) $ipAddress) ? mb_substr((string) $ipAddress, 0, 45) : null,
                 'data_json' => $dataJson,
             ]
@@ -1168,6 +1291,149 @@ class BuyCoursesPlugin extends Plugin
                 'order' => 'audit_entry_id DESC',
             ]
         );
+    }
+
+    /**
+     * Return the last successful payment date and the total amount collected for a service sale.
+     */
+    public function getServiceSalePaymentSummary(array $serviceSale): array
+    {
+        $serviceSaleId = (int) ($serviceSale['id'] ?? 0);
+        $status = (int) ($serviceSale['status'] ?? self::SERVICE_STATUS_PENDING);
+        $baseAmount = (float) ($serviceSale['price'] ?? 0);
+        $basePaymentCollected = self::SERVICE_STATUS_COMPLETED === $status
+            || (int) ($serviceSale['upgraded_to_sale_id'] ?? 0) > 0;
+        $initialPaymentDate = '';
+        $lastPaymentDate = '';
+        $renewalPayments = [];
+        $seenRenewalPaymentEvents = [];
+
+        if ($serviceSaleId > 0 && $this->hasPluginTable(self::TABLE_AUDIT)) {
+            $auditEntries = Database::select(
+                'action, created_at, data_json',
+                Database::get_main_table(self::TABLE_AUDIT),
+                [
+                    'where' => [
+                        'object_type = ? AND object_id = ?' => [self::AUDIT_OBJECT_SERVICE_SALE, $serviceSaleId],
+                    ],
+                    'order' => 'id ASC',
+                ]
+            );
+
+            foreach ($auditEntries as $auditEntry) {
+                $action = (string) ($auditEntry['action'] ?? '');
+                $paymentDate = trim((string) ($auditEntry['created_at'] ?? ''));
+
+                if (self::AUDIT_ACTION_SERVICE_SALE_COMPLETED === $action) {
+                    $basePaymentCollected = true;
+                    if ('' !== $paymentDate) {
+                        $initialPaymentDate = $paymentDate;
+                        if ('' === $lastPaymentDate || strtotime($paymentDate) > strtotime($lastPaymentDate)) {
+                            $lastPaymentDate = $paymentDate;
+                        }
+                    }
+
+                    continue;
+                }
+
+                if (self::AUDIT_ACTION_RENEWAL_PAYMENT_SUCCEEDED !== $action) {
+                    continue;
+                }
+
+                $auditData = [];
+                $dataJson = trim((string) ($auditEntry['data_json'] ?? ''));
+                if ('' !== $dataJson) {
+                    $decoded = json_decode($dataJson, true);
+                    if (is_array($decoded)) {
+                        $auditData = $decoded;
+                    }
+                }
+
+                $amount = null;
+                if (isset($auditData['amount_paid']) && is_numeric($auditData['amount_paid'])) {
+                    $amount = (float) $auditData['amount_paid'];
+                } elseif (isset($auditData['amount']) && is_numeric($auditData['amount'])) {
+                    $amount = (float) $auditData['amount'];
+                }
+
+                $gateway = strtolower(trim((string) ($auditData['gateway'] ?? $serviceSale['recurring_gateway'] ?? '')));
+                $paymentEventId = trim((string) (
+                    $auditData['event_id']
+                    ?? $auditData['event_key']
+                    ?? $auditData['transaction_id']
+                    ?? ''
+                ));
+                if ('' !== $paymentEventId) {
+                    $deduplicationKey = $gateway.':'.$paymentEventId;
+                    if (isset($seenRenewalPaymentEvents[$deduplicationKey])) {
+                        continue;
+                    }
+                    $seenRenewalPaymentEvents[$deduplicationKey] = true;
+                }
+
+                $renewalPayments[] = [
+                    'amount' => $amount,
+                    'billing_reason' => strtolower(trim((string) ($auditData['billing_reason'] ?? ''))),
+                    'gateway' => $gateway,
+                    'payment_date' => $paymentDate,
+                ];
+
+                if ('' !== $paymentDate
+                    && ('' === $lastPaymentDate || strtotime($paymentDate) > strtotime($lastPaymentDate))
+                ) {
+                    $lastPaymentDate = $paymentDate;
+                }
+            }
+        }
+
+        if ($basePaymentCollected && '' === $initialPaymentDate) {
+            $initialPaymentDate = trim((string) ($serviceSale['buy_date'] ?? ''));
+            if ('' !== $initialPaymentDate
+                && ('' === $lastPaymentDate || strtotime($initialPaymentDate) > strtotime($lastPaymentDate))
+            ) {
+                $lastPaymentDate = $initialPaymentDate;
+            }
+        }
+
+        $totalCollected = $basePaymentCollected ? $baseAmount : 0.0;
+        $stripeInitialChargeMatched = false;
+        $initialPaymentTimestamp = '' !== $initialPaymentDate ? strtotime($initialPaymentDate) : false;
+
+        foreach ($renewalPayments as $renewalPayment) {
+            $amount = $renewalPayment['amount'];
+            if (null === $amount) {
+                continue;
+            }
+
+            $isInitialStripeCharge = false;
+            if ($basePaymentCollected && 'stripe' === $renewalPayment['gateway']) {
+                if ('subscription_create' === $renewalPayment['billing_reason']) {
+                    $isInitialStripeCharge = true;
+                } elseif (!$stripeInitialChargeMatched
+                    && '' === $renewalPayment['billing_reason']
+                    && false !== $initialPaymentTimestamp
+                    && '' !== $renewalPayment['payment_date']
+                    && abs((float) $amount - $baseAmount) < 0.005
+                ) {
+                    $renewalTimestamp = strtotime($renewalPayment['payment_date']);
+                    $isInitialStripeCharge = false !== $renewalTimestamp
+                        && abs($renewalTimestamp - $initialPaymentTimestamp) <= 900;
+                }
+            }
+
+            if ($isInitialStripeCharge) {
+                $stripeInitialChargeMatched = true;
+
+                continue;
+            }
+
+            $totalCollected += $amount;
+        }
+
+        return [
+            'last_payment_date' => $lastPaymentDate,
+            'total_collected' => round($totalCollected, 2),
+        ];
     }
 
     public function getAuditActionLabel(string $action): string
@@ -1326,6 +1592,7 @@ class BuyCoursesPlugin extends Plugin
             return;
         }
 
+        // TODO(db-neutral): SHOW COLUMNS (schema introspection)
         $columnsResult = Database::query("SHOW COLUMNS FROM $extraFieldTable");
         if (false === $columnsResult) {
             return;
@@ -1462,6 +1729,11 @@ class BuyCoursesPlugin extends Plugin
                 'title' => $this->get_lang('AiCourseFeatureCourseAnalyserTitle'),
                 'description' => $this->get_lang('AiCourseFeatureCourseAnalyserDescription'),
             ],
+            self::AI_COURSE_FEATURE_TOOLBOX => [
+                'variable' => self::AI_COURSE_FEATURE_TOOLBOX,
+                'title' => $this->get_lang('AiCourseFeatureToolboxTitle'),
+                'description' => $this->get_lang('AiCourseFeatureToolboxDescription'),
+            ],
             self::AI_COURSE_FEATURE_VIDEO_GENERATOR => [
                 'variable' => self::AI_COURSE_FEATURE_VIDEO_GENERATOR,
                 'title' => $this->get_lang('AiCourseFeatureVideoGeneratorTitle'),
@@ -1533,7 +1805,7 @@ class BuyCoursesPlugin extends Plugin
             return null;
         }
 
-        return json_encode($features, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        return json_encode($features, \JSON_UNESCAPED_UNICODE | \JSON_UNESCAPED_SLASHES);
     }
 
     public function getAiCourseFeatureSummary(array|string|null $rawFeatures): string
@@ -1605,14 +1877,12 @@ class BuyCoursesPlugin extends Plugin
             }
 
             $configurations[$variable] = $availableFields[$variable] + [
-                    'granted_value' => (int) ($row['granted_value'] ?? 0),
-                ];
+                'granted_value' => (int) ($row['granted_value'] ?? 0),
+            ];
         }
 
         return $configurations;
     }
-
-
 
     public function buildBenefitFormDefaults(int $serviceId = 0): array
     {
@@ -1651,6 +1921,16 @@ class BuyCoursesPlugin extends Plugin
             return;
         }
 
+        // Reopen any course this buyer had closed for exceeding their course-creation
+        // limit while unsubscribed. This must run regardless of whether the service
+        // below has benefit extra-field configurations, so it happens before that check.
+        // Passing this sale's own id/service repoints the reactivated course's stale
+        // service_sale_id to it, so the recurring subscriptions processor stops matching
+        // the old, permanently-expired sale it was originally linked under.
+        (new BuyCoursesExpiryHelper(Database::getManager()->getConnection()))
+            ->reactivateClosedCoursesForUser($buyerId, $serviceSaleId, (int) $serviceSale['service_id'])
+        ;
+
         $configurations = $this->getServiceBenefitConfigurations((int) $serviceSale['service_id']);
         if (empty($configurations)) {
             return;
@@ -1672,7 +1952,7 @@ class BuyCoursesPlugin extends Plugin
             UserManager::update_extra_field_value(
                 $buyerId,
                 $configuration['variable'],
-                json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+                json_encode($payload, \JSON_UNESCAPED_UNICODE | \JSON_UNESCAPED_SLASHES)
             );
 
             if (self::EXTRA_FIELD_HOSTING_LIMIT === $configuration['variable']) {
@@ -1719,11 +1999,13 @@ class BuyCoursesPlugin extends Plugin
         }
 
         $frozenTable = Database::get_main_table(self::TABLE_FROZEN_ENROLLMENT);
-        $courseIdsSql = implode(',', $courseIds);
 
-        Database::query(
-            "DELETE FROM $frozenTable WHERE course_id IN ($courseIdsSql)"
-        );
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $qb->delete($frozenTable)
+            ->where('course_id IN (:courseIds)')
+            ->setParameter('courseIds', $courseIds, ArrayParameterType::INTEGER)
+            ->executeStatement()
+        ;
     }
 
     private function buildBenefitPayload(string $variable, int $grantedValue, string $expiry): ?array
@@ -1778,7 +2060,7 @@ class BuyCoursesPlugin extends Plugin
         UserManager::update_extra_field_value(
             $userId,
             $variable,
-            null === $benefitPayload ? '' : json_encode($benefitPayload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+            null === $benefitPayload ? '' : json_encode($benefitPayload, \JSON_UNESCAPED_UNICODE | \JSON_UNESCAPED_SLASHES)
         );
 
         return $benefitPayload;
@@ -1795,28 +2077,24 @@ class BuyCoursesPlugin extends Plugin
         $serviceRelTable = Database::get_main_table(self::TABLE_SERVICE_REL_EXTRA_FIELD);
         $serviceSaleTable = Database::get_main_table(self::TABLE_SERVICES_SALE);
 
-        $fieldId = (int) $field['id'];
-        $userId = (int) $userId;
-        $status = (int) self::SERVICE_STATUS_COMPLETED;
-        $now = Database::escape_string(api_get_utc_datetime());
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $qb->select('rel.granted_value', 'ss.date_end')
+            ->from($serviceRelTable, 'rel')
+            ->innerJoin('rel', $serviceSaleTable, 'ss', 'rel.service_id = ss.service_id')
+            ->where('rel.extra_field_id = :fieldId')
+            ->andWhere('ss.buyer_id = :userId')
+            ->andWhere('ss.status = :status')
+            ->andWhere('ss.date_end >= :now')
+            ->orderBy('ss.date_end', 'DESC')
+            ->addOrderBy('ss.id', 'DESC')
+            ->setMaxResults(1)
+            ->setParameter('fieldId', (int) $field['id'])
+            ->setParameter('userId', (int) $userId)
+            ->setParameter('status', (int) self::SERVICE_STATUS_COMPLETED)
+            ->setParameter('now', api_get_utc_datetime())
+        ;
 
-        $sql = "SELECT rel.granted_value, ss.date_end
-            FROM $serviceRelTable rel
-            INNER JOIN $serviceSaleTable ss
-                ON rel.service_id = ss.service_id
-            WHERE rel.extra_field_id = $fieldId
-              AND ss.buyer_id = $userId
-              AND ss.status = $status
-              AND ss.date_end >= '$now'
-            ORDER BY ss.date_end DESC, ss.id DESC
-            LIMIT 1";
-
-        $result = Database::query($sql);
-        if (false === $result) {
-            return null;
-        }
-
-        $row = Database::fetch_array($result);
+        $row = $qb->executeQuery()->fetchAssociative();
         if (empty($row)) {
             return null;
         }
@@ -1864,39 +2142,635 @@ class BuyCoursesPlugin extends Plugin
         return sprintf($this->get_lang('BenefitSummaryValueUntil'), $value.' '.$definition['unit'], $expiry);
     }
 
-    public function getServiceBenefitSummaries(int $serviceId, int $userId = 0): array
+    private function getServiceSaleAuditPaymentRows(int $serviceSaleId): array
     {
-        $summaries = [];
-        foreach ($this->getServiceBenefitConfigurations($serviceId) as $configuration) {
-            $summary = [
-                'title' => $configuration['title'],
-                'description' => $configuration['description'],
-                'granted_value' => (int) $configuration['granted_value'],
-                'unit' => $configuration['unit'],
-            ];
-
-            if ($userId > 0) {
-                $summary['active_payload'] = $this->getActiveBenefitPayload($userId, $configuration['variable']);
-                $summary['active_summary'] = $this->formatBenefitPayloadSummary($configuration['variable'], $summary['active_payload']);
-            }
-
-            $summaries[] = $summary;
+        if ($serviceSaleId <= 0 || !$this->hasPluginTable(self::TABLE_AUDIT)) {
+            return [];
         }
 
-        return $summaries;
+        return Database::select(
+            'id, action, created_at, data_json',
+            Database::get_main_table(self::TABLE_AUDIT),
+            [
+                'where' => [
+                    'object_type = ? AND object_id = ?' => [self::AUDIT_OBJECT_SERVICE_SALE, $serviceSaleId],
+                ],
+                'order' => 'id ASC',
+            ]
+        );
+    }
+
+    private function decodeAuditData(array $auditEntry): array
+    {
+        $dataJson = trim((string) ($auditEntry['data_json'] ?? ''));
+        if ('' === $dataJson) {
+            return [];
+        }
+
+        $decoded = json_decode($dataJson, true);
+
+        return is_array($decoded) ? $decoded : [];
+    }
+
+    private function getStripeRecurringSubscriptionId(array $serviceSale): string
+    {
+        $gateway = strtolower(trim((string) ($serviceSale['recurring_gateway'] ?? '')));
+        $paymentType = (int) ($serviceSale['payment_type'] ?? 0);
+
+        if ('' === $gateway && self::PAYMENT_TYPE_STRIPE === $paymentType) {
+            $gateway = 'stripe';
+        }
+
+        if ('stripe' !== $gateway) {
+            return '';
+        }
+
+        $subscriptionId = trim((string) (
+            $serviceSale['gateway_subscription_id']
+            ?? $serviceSale['recurring_profile_id']
+            ?? ''
+        ));
+        if ('' !== $subscriptionId) {
+            return $subscriptionId;
+        }
+
+        $serviceSaleId = (int) ($serviceSale['id'] ?? 0);
+        if ($serviceSaleId <= 0) {
+            return '';
+        }
+
+        foreach ($this->getServiceSaleAuditPaymentRows($serviceSaleId) as $auditEntry) {
+            $auditData = $this->decodeAuditData($auditEntry);
+            $subscriptionId = trim((string) ($auditData['subscription_id'] ?? ''));
+            if ('' === $subscriptionId) {
+                continue;
+            }
+
+            // Older Stripe service sales could have the subscription only in the
+            // audit payload. Persist it once so future webhooks and reconciliation
+            // can use the indexed service-sale columns directly.
+            $this->updateServiceSaleGatewayData($serviceSaleId, [
+                'recurring_gateway' => 'stripe',
+                'gateway_subscription_id' => $subscriptionId,
+                'recurring_profile_id' => $subscriptionId,
+            ]);
+
+            return $subscriptionId;
+        }
+
+        return '';
+    }
+
+    private function getStripeObjectId(mixed $value): string
+    {
+        if (is_string($value) || is_numeric($value)) {
+            return trim((string) $value);
+        }
+
+        if (is_object($value) && isset($value->id)) {
+            return trim((string) $value->id);
+        }
+
+        if (is_array($value) && isset($value['id'])) {
+            return trim((string) $value['id']);
+        }
+
+        return '';
+    }
+
+    private function getStripeInvoiceTransactionId(object $invoice): string
+    {
+        foreach (['payment_intent', 'charge'] as $property) {
+            if (!isset($invoice->{$property})) {
+                continue;
+            }
+
+            $id = $this->getStripeObjectId($invoice->{$property});
+            if ('' !== $id) {
+                return $id;
+            }
+        }
+
+        $payments = $invoice->payments->data ?? [];
+        foreach (is_iterable($payments) ? $payments : [] as $payment) {
+            $paymentObject = $payment->payment ?? null;
+            if (null === $paymentObject) {
+                continue;
+            }
+
+            foreach (['payment_intent', 'charge'] as $property) {
+                if (!isset($paymentObject->{$property})) {
+                    continue;
+                }
+
+                $id = $this->getStripeObjectId($paymentObject->{$property});
+                if ('' !== $id) {
+                    return $id;
+                }
+            }
+
+            $id = $this->getStripeObjectId($paymentObject);
+            if ('' !== $id) {
+                return $id;
+            }
+        }
+
+        return '';
+    }
+
+    private function getStripeInvoicePaidDate(object $invoice): string
+    {
+        $paidAt = (int) ($invoice->status_transitions->paid_at ?? 0);
+        if ($paidAt <= 0) {
+            $paidAt = (int) ($invoice->created ?? 0);
+        }
+
+        return $paidAt > 0 ? gmdate('Y-m-d H:i:s', $paidAt) : api_get_utc_datetime();
+    }
+
+    private function getStripeInvoicePeriodEnd(object $invoice): string
+    {
+        $latestPeriodEnd = 0;
+        $lines = $invoice->lines->data ?? [];
+
+        foreach (is_iterable($lines) ? $lines : [] as $line) {
+            $periodEnd = (int) ($line->period->end ?? 0);
+            if ($periodEnd > $latestPeriodEnd) {
+                $latestPeriodEnd = $periodEnd;
+            }
+        }
+
+        return $latestPeriodEnd > 0 ? gmdate('Y-m-d H:i:s', $latestPeriodEnd) : '';
+    }
+
+    private function getStripeSubscriptionPeriodEnd(object $subscription): string
+    {
+        $latestPeriodEnd = (int) ($subscription->current_period_end ?? 0);
+        $items = $subscription->items->data ?? [];
+
+        foreach (is_iterable($items) ? $items : [] as $item) {
+            $itemPeriodEnd = (int) ($item->current_period_end ?? 0);
+            if ($itemPeriodEnd > $latestPeriodEnd) {
+                $latestPeriodEnd = $itemPeriodEnd;
+            }
+        }
+
+        return $latestPeriodEnd > 0 ? gmdate('Y-m-d H:i:s', $latestPeriodEnd) : '';
+    }
+
+    private function getExistingStripePaymentAuditFingerprints(int $serviceSaleId): array
+    {
+        $identifiers = [];
+        $signatures = [];
+
+        foreach ($this->getServiceSaleAuditPaymentRows($serviceSaleId) as $auditEntry) {
+            if (self::AUDIT_ACTION_RENEWAL_PAYMENT_SUCCEEDED !== (string) ($auditEntry['action'] ?? '')) {
+                continue;
+            }
+
+            $auditData = $this->decodeAuditData($auditEntry);
+
+            foreach (['invoice_id', 'event_id', 'event_key', 'transaction_id'] as $key) {
+                $value = trim((string) ($auditData[$key] ?? ''));
+                if ('' !== $value) {
+                    $identifiers[$value] = true;
+                }
+            }
+
+            $amount = null;
+            if (isset($auditData['amount_paid']) && is_numeric($auditData['amount_paid'])) {
+                $amount = (float) $auditData['amount_paid'];
+            } elseif (isset($auditData['amount']) && is_numeric($auditData['amount'])) {
+                $amount = (float) $auditData['amount'];
+            }
+
+            $currency = strtoupper(trim((string) ($auditData['currency'] ?? '')));
+            $billingReason = strtolower(trim((string) ($auditData['billing_reason'] ?? '')));
+            $paymentTimestamp = strtotime((string) ($auditEntry['created_at'] ?? ''));
+
+            if (null !== $amount && '' !== $currency && false !== $paymentTimestamp) {
+                $signatures[] = [
+                    'amount' => $amount,
+                    'currency' => $currency,
+                    'billing_reason' => $billingReason,
+                    'timestamp' => $paymentTimestamp,
+                ];
+            }
+        }
+
+        return [
+            'identifiers' => $identifiers,
+            'signatures' => $signatures,
+        ];
+    }
+
+    private function stripePaymentAuditSignatureExists(
+        array $fingerprints,
+        float $amount,
+        string $currency,
+        string $billingReason,
+        string $paymentDate
+    ): bool {
+        $paymentTimestamp = strtotime($paymentDate);
+        if (false === $paymentTimestamp) {
+            return false;
+        }
+
+        foreach ($fingerprints['signatures'] ?? [] as $signature) {
+            if (abs((float) ($signature['amount'] ?? 0) - $amount) >= 0.005) {
+                continue;
+            }
+
+            if ($currency !== strtoupper(trim((string) ($signature['currency'] ?? '')))) {
+                continue;
+            }
+
+            $existingBillingReason = strtolower(trim((string) ($signature['billing_reason'] ?? '')));
+            if ('' !== $billingReason && '' !== $existingBillingReason && $billingReason !== $existingBillingReason) {
+                continue;
+            }
+
+            $existingTimestamp = (int) ($signature['timestamp'] ?? 0);
+            if ($existingTimestamp > 0 && abs($existingTimestamp - $paymentTimestamp) <= 1800) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public function shouldReconcileStripeRecurringServiceSale(array $serviceSale): bool
+    {
+        $subscriptionId = $this->getStripeRecurringSubscriptionId($serviceSale);
+        if ('' === $subscriptionId) {
+            return false;
+        }
+
+        $dateEnd = trim((string) ($serviceSale['date_end'] ?? ''));
+        $dateEndTimestamp = '' !== $dateEnd ? strtotime($dateEnd) : false;
+        if (false === $dateEndTimestamp || $dateEndTimestamp < time()) {
+            return true;
+        }
+
+        $durationDays = max(0, (int) ($serviceSale['service']['duration_days'] ?? $serviceSale['duration_days'] ?? 0));
+        $buyDate = trim((string) ($serviceSale['buy_date'] ?? ''));
+        $buyTimestamp = '' !== $buyDate ? strtotime($buyDate) : false;
+
+        if ($durationDays <= 0 || false === $buyTimestamp) {
+            return false;
+        }
+
+        $expectedFirstRenewalTimestamp = strtotime('+'.$durationDays.' days', $buyTimestamp);
+        if (false === $expectedFirstRenewalTimestamp || time() < $expectedFirstRenewalTimestamp) {
+            return false;
+        }
+
+        $firstRenewalTimestamp = null;
+        foreach ($this->getServiceSaleAuditPaymentRows((int) ($serviceSale['id'] ?? 0)) as $auditEntry) {
+            if (self::AUDIT_ACTION_RENEWAL_PAYMENT_SUCCEEDED !== (string) ($auditEntry['action'] ?? '')) {
+                continue;
+            }
+
+            $auditData = $this->decodeAuditData($auditEntry);
+            if ('subscription_create' === strtolower(trim((string) ($auditData['billing_reason'] ?? '')))) {
+                continue;
+            }
+
+            $auditTimestamp = strtotime((string) ($auditEntry['created_at'] ?? ''));
+            if (false !== $auditTimestamp && (null === $firstRenewalTimestamp || $auditTimestamp < $firstRenewalTimestamp)) {
+                $firstRenewalTimestamp = $auditTimestamp;
+            }
+        }
+
+        if (null === $firstRenewalTimestamp) {
+            return true;
+        }
+
+        // A renewal recorded much later than the first expected period usually
+        // means older Stripe invoices predate the local audit implementation.
+        return $firstRenewalTimestamp > strtotime('+7 days', $expectedFirstRenewalTimestamp);
+    }
+
+    public function reconcileStripeRecurringServiceSale(int $serviceSaleId, bool $force = false): array
+    {
+        $serviceSale = $this->getServiceSale($serviceSaleId);
+        if (empty($serviceSale)) {
+            return ['success' => false, 'imported' => 0, 'error' => 'Service sale not found.'];
+        }
+
+        $subscriptionId = $this->getStripeRecurringSubscriptionId($serviceSale);
+        if ('' === $subscriptionId) {
+            return ['success' => true, 'imported' => 0, 'skipped' => true];
+        }
+
+        if ($this->stripeInvoiceReadPermissionDenied) {
+            return [
+                'success' => false,
+                'imported' => 0,
+                'skipped' => true,
+                'error_code' => 'stripe_invoice_read_permission_missing',
+                'error' => 'Stripe restricted API key requires Invoices: Read permission.',
+            ];
+        }
+
+        if (!$force && !$this->shouldReconcileStripeRecurringServiceSale($serviceSale)) {
+            return ['success' => true, 'imported' => 0, 'skipped' => true];
+        }
+
+        try {
+            $stripeParams = $this->getStripeParams();
+            $secretKey = trim((string) ($stripeParams['secret_key'] ?? ''));
+            if ('' === $secretKey) {
+                return ['success' => false, 'imported' => 0, 'error' => 'Stripe secret key is not configured.'];
+            }
+
+            Stripe::setApiKey($secretKey);
+            Stripe::setAppInfo('ChamiloBuyCoursesPlugin');
+
+            $subscription = Subscription::retrieve($subscriptionId);
+            $subscriptionPeriodEnd = $this->getStripeSubscriptionPeriodEnd($subscription);
+            $fingerprints = $this->getExistingStripePaymentAuditFingerprints($serviceSaleId);
+            $existingIdentifiers = $fingerprints['identifiers'] ?? [];
+
+            $latestPaymentDate = '';
+            $latestPeriodEnd = '';
+            $latestTransactionId = '';
+            $imported = 0;
+            $params = [
+                'subscription' => $subscriptionId,
+                'limit' => 100,
+            ];
+            $pageCount = 0;
+
+            do {
+                $invoiceCollection = Invoice::all($params);
+                $invoices = $invoiceCollection->data ?? [];
+
+                foreach (is_iterable($invoices) ? $invoices : [] as $invoice) {
+                    $invoiceId = trim((string) ($invoice->id ?? ''));
+                    if ('' === $invoiceId) {
+                        continue;
+                    }
+
+                    $isPaid = true === (bool) ($invoice->paid ?? false)
+                        || 'paid' === strtolower(trim((string) ($invoice->status ?? '')));
+                    if (!$isPaid) {
+                        continue;
+                    }
+
+                    $amountPaid = isset($invoice->amount_paid) && is_numeric($invoice->amount_paid)
+                        ? ((float) $invoice->amount_paid / 100)
+                        : 0.0;
+                    $currency = strtoupper(trim((string) ($invoice->currency ?? '')));
+                    $billingReason = strtolower(trim((string) ($invoice->billing_reason ?? '')));
+                    $transactionId = $this->getStripeInvoiceTransactionId($invoice);
+                    $paymentDate = $this->getStripeInvoicePaidDate($invoice);
+                    $periodEnd = $this->getStripeInvoicePeriodEnd($invoice);
+
+                    if ('' !== $paymentDate
+                        && ('' === $latestPaymentDate || strtotime($paymentDate) > strtotime($latestPaymentDate))
+                    ) {
+                        $latestPaymentDate = $paymentDate;
+                        $latestTransactionId = $transactionId;
+                    }
+
+                    if ('' !== $periodEnd
+                        && ('' === $latestPeriodEnd || strtotime($periodEnd) > strtotime($latestPeriodEnd))
+                    ) {
+                        $latestPeriodEnd = $periodEnd;
+                    }
+
+                    if (isset($existingIdentifiers[$invoiceId])
+                        || ('' !== $transactionId && isset($existingIdentifiers[$transactionId]))
+                        || $this->stripePaymentAuditSignatureExists(
+                            $fingerprints,
+                            $amountPaid,
+                            $currency,
+                            $billingReason,
+                            $paymentDate
+                        )
+                    ) {
+                        continue;
+                    }
+
+                    $auditData = [
+                        'gateway' => 'stripe',
+                        'event_id' => $invoiceId,
+                        'event_type' => 'invoice.paid',
+                        'invoice_id' => $invoiceId,
+                        'billing_reason' => $billingReason,
+                        'subscription_id' => $subscriptionId,
+                        'transaction_id' => $transactionId,
+                        'next_charge_date' => '' !== $periodEnd ? $periodEnd : null,
+                        'amount_paid' => $amountPaid,
+                        'currency' => $currency,
+                        'reconciled_from_gateway' => true,
+                    ];
+
+                    if ($this->recordAudit(
+                        self::AUDIT_ACTION_RENEWAL_PAYMENT_SUCCEEDED,
+                        self::AUDIT_OBJECT_SERVICE_SALE,
+                        $serviceSaleId,
+                        $auditData,
+                        0,
+                        self::AUDIT_SOURCE_GATEWAY,
+                        null,
+                        $paymentDate
+                    )) {
+                        ++$imported;
+                        $existingIdentifiers[$invoiceId] = true;
+                        if ('' !== $transactionId) {
+                            $existingIdentifiers[$transactionId] = true;
+                        }
+                    }
+                }
+
+                $pageCount++;
+                $hasMore = !empty($invoiceCollection->has_more);
+                $lastInvoice = is_array($invoices) && [] !== $invoices ? end($invoices) : null;
+                $lastInvoiceId = is_object($lastInvoice) ? trim((string) ($lastInvoice->id ?? '')) : '';
+
+                if ($hasMore && '' !== $lastInvoiceId) {
+                    $params['starting_after'] = $lastInvoiceId;
+                } else {
+                    $hasMore = false;
+                }
+            } while ($hasMore && $pageCount < 10);
+
+            $candidateDateEnd = $subscriptionPeriodEnd;
+            if ('' !== $latestPeriodEnd
+                && ('' === $candidateDateEnd || strtotime($latestPeriodEnd) > strtotime($candidateDateEnd))
+            ) {
+                $candidateDateEnd = $latestPeriodEnd;
+            }
+
+            $gatewayData = [
+                'recurring_gateway' => 'stripe',
+                'gateway_subscription_id' => $subscriptionId,
+                'recurring_profile_id' => $subscriptionId,
+            ];
+
+            $customerId = $this->getStripeObjectId($subscription->customer ?? null);
+            if ('' !== $customerId) {
+                $gatewayData['gateway_customer_id'] = $customerId;
+            }
+
+            if ('' !== $candidateDateEnd) {
+                $storedDateEnd = trim((string) ($serviceSale['date_end'] ?? ''));
+                if ('' === $storedDateEnd || strtotime($candidateDateEnd) > strtotime($storedDateEnd)) {
+                    $gatewayData['date_end'] = $candidateDateEnd;
+                    $gatewayData['next_charge_date'] = $candidateDateEnd;
+                }
+            }
+
+            if ('' !== $latestTransactionId) {
+                $gatewayData['gateway_transaction_id'] = $latestTransactionId;
+            }
+
+            $subscriptionStatus = strtolower(trim((string) ($subscription->status ?? '')));
+            $cancelAtPeriodEnd = !empty($subscription->cancel_at_period_end);
+
+            if ($cancelAtPeriodEnd || 'canceled' === $subscriptionStatus) {
+                $gatewayData['recurring_payment'] = self::SERVICE_RECURRING_PAYMENT_CANCELLED;
+
+                $cancelledTimestamp = (int) (
+                    $subscription->canceled_at
+                    ?? $subscription->cancel_at
+                    ?? 0
+                );
+                if ($cancelledTimestamp > 0) {
+                    $gatewayData['cancelled_at'] = gmdate('Y-m-d H:i:s', $cancelledTimestamp);
+                } elseif ('' === trim((string) ($serviceSale['cancelled_at'] ?? ''))) {
+                    $gatewayData['cancelled_at'] = api_get_utc_datetime();
+                }
+            } elseif (in_array($subscriptionStatus, ['past_due', 'unpaid', 'incomplete'], true)) {
+                $gatewayData['recurring_payment'] = self::SERVICE_RECURRING_PAYMENT_SUSPENDED;
+            } elseif (in_array($subscriptionStatus, ['active', 'trialing'], true)) {
+                $gatewayData['recurring_payment'] = self::SERVICE_RECURRING_PAYMENT_ENABLED;
+                $gatewayData['cancelled_at'] = null;
+            }
+
+            $this->updateServiceSaleGatewayData($serviceSaleId, $gatewayData);
+
+            return [
+                'success' => true,
+                'imported' => $imported,
+                'date_end' => $gatewayData['date_end'] ?? (string) ($serviceSale['date_end'] ?? ''),
+                'last_payment_date' => $latestPaymentDate,
+            ];
+        } catch (Throwable $exception) {
+            $errorMessage = $exception->getMessage();
+            $normalizedError = strtolower($errorMessage);
+            $invoiceReadPermissionDenied = str_contains($normalizedError, 'invoice_read')
+                || (str_contains($normalizedError, 'permission denied')
+                    && str_contains($normalizedError, 'invoice'));
+
+            if ($invoiceReadPermissionDenied) {
+                if (!$this->stripeInvoiceReadPermissionDenied) {
+                    error_log(
+                        '[BuyCourses][Stripe] Recurring service payment reconciliation stopped for this request: '.
+                        'the configured Stripe restricted API key requires Invoices: Read (invoice_read) permission. '.
+                        'See public/plugin/BuyCourses/README.md for setup instructions.'
+                    );
+                }
+
+                $this->stripeInvoiceReadPermissionDenied = true;
+
+                return [
+                    'success' => false,
+                    'imported' => 0,
+                    'error_code' => 'stripe_invoice_read_permission_missing',
+                    'error' => $errorMessage,
+                ];
+            }
+
+            error_log(
+                '[BuyCourses][Stripe] Could not reconcile recurring service payment history. service_sale_id='.
+                $serviceSaleId.
+                ' subscription_id='.
+                $subscriptionId.
+                ' error='.
+                $errorMessage
+            );
+
+            return [
+                'success' => false,
+                'imported' => 0,
+                'error' => $errorMessage,
+            ];
+        }
+    }
+
+    public function reconcileStripeRecurringServiceSalesForUser(int $userId): void
+    {
+        if ($userId <= 0) {
+            return;
+        }
+
+        foreach ($this->getServiceSales($userId) as $serviceSale) {
+            if ('' === $this->getStripeRecurringSubscriptionId($serviceSale)) {
+                continue;
+            }
+
+            $this->reconcileStripeRecurringServiceSale((int) ($serviceSale['id'] ?? 0));
+        }
+    }
+
+    private function getServiceSaleEffectiveDateEnd(array $serviceSale): string
+    {
+        $effectiveDateEnd = trim((string) ($serviceSale['date_end'] ?? ''));
+        $durationDays = max(0, (int) ($serviceSale['service']['duration_days'] ?? $serviceSale['duration_days'] ?? 0));
+
+        foreach ($this->getServiceSaleAuditPaymentRows((int) ($serviceSale['id'] ?? 0)) as $auditEntry) {
+            if (self::AUDIT_ACTION_RENEWAL_PAYMENT_SUCCEEDED !== (string) ($auditEntry['action'] ?? '')) {
+                continue;
+            }
+
+            $auditData = $this->decodeAuditData($auditEntry);
+            $candidateDateEnd = trim((string) (
+                $auditData['next_charge_date']
+                ?? $auditData['new_date_end']
+                ?? ''
+            ));
+
+            if ('' === $candidateDateEnd && $durationDays > 0) {
+                $paymentDate = trim((string) ($auditEntry['created_at'] ?? ''));
+                if ('' !== $paymentDate) {
+                    $timestamp = strtotime($paymentDate);
+                    if (false !== $timestamp) {
+                        $candidateDateEnd = gmdate('Y-m-d H:i:s', strtotime('+'.$durationDays.' days', $timestamp));
+                    }
+                }
+            }
+
+            if ('' !== $candidateDateEnd
+                && ('' === $effectiveDateEnd || strtotime($candidateDateEnd) > strtotime($effectiveDateEnd))
+            ) {
+                $effectiveDateEnd = $candidateDateEnd;
+            }
+        }
+
+        return $effectiveDateEnd;
     }
 
     public function getActiveServicesForUser(int $userId): array
     {
-        $servicesByKey = [];
+        $services = [];
 
         foreach ($this->getServiceSales($userId, self::SERVICE_STATUS_COMPLETED) as $serviceSale) {
-            if ((int) ($serviceSale['status'] ?? self::SERVICE_STATUS_PENDING) !== self::SERVICE_STATUS_COMPLETED) {
+            if (self::SERVICE_STATUS_COMPLETED !== (int) ($serviceSale['status'] ?? self::SERVICE_STATUS_PENDING)) {
                 continue;
             }
 
-            if (empty($serviceSale['date_end']) || strtotime((string) $serviceSale['date_end']) < time()) {
+            $effectiveDateEnd = $this->getServiceSaleEffectiveDateEnd($serviceSale);
+            if ('' === $effectiveDateEnd || strtotime($effectiveDateEnd) < time()) {
                 continue;
+            }
+
+            $serviceSale['date_end'] = $effectiveDateEnd;
+            $storedNextChargeDate = trim((string) ($serviceSale['next_charge_date'] ?? ''));
+            if ('' === $storedNextChargeDate || strtotime($effectiveDateEnd) > strtotime($storedNextChargeDate)) {
+                $serviceSale['next_charge_date'] = $effectiveDateEnd;
             }
 
             $benefitSummaries = [];
@@ -1904,7 +2778,7 @@ class BuyCoursesPlugin extends Plugin
                 $payload = $this->buildBenefitPayload(
                     $configuration['variable'],
                     (int) $configuration['granted_value'],
-                    (string) $serviceSale['date_end']
+                    $effectiveDateEnd
                 );
 
                 $benefitSummaries[] = [
@@ -1918,33 +2792,8 @@ class BuyCoursesPlugin extends Plugin
             }
 
             $serviceSale['benefit_summaries'] = $benefitSummaries;
-
-            $serviceKey = implode(':', [
-                (int) ($serviceSale['service_id'] ?? 0),
-                (int) ($serviceSale['node_type'] ?? 0),
-                (int) ($serviceSale['node_id'] ?? 0),
-            ]);
-
-            $currentService = $servicesByKey[$serviceKey] ?? null;
-            if (null !== $currentService) {
-                $currentDateEnd = (string) ($currentService['date_end'] ?? '');
-                $candidateDateEnd = (string) ($serviceSale['date_end'] ?? '');
-                $currentId = (int) ($currentService['id'] ?? 0);
-                $candidateId = (int) ($serviceSale['id'] ?? 0);
-
-                if ($candidateDateEnd < $currentDateEnd) {
-                    continue;
-                }
-
-                if ($candidateDateEnd === $currentDateEnd && $candidateId <= $currentId) {
-                    continue;
-                }
-            }
-
-            $servicesByKey[$serviceKey] = $serviceSale;
+            $services[] = $serviceSale;
         }
-
-        $services = array_values($servicesByKey);
 
         usort($services, static function (array $left, array $right): int {
             return strcmp((string) ($right['date_end'] ?? ''), (string) ($left['date_end'] ?? ''));
@@ -1969,12 +2818,11 @@ class BuyCoursesPlugin extends Plugin
         foreach ($sales as $sale) {
             $history[] = [
                 'date' => (string) ($sale['date'] ?? ''),
-                'type' => (int) $sale['product_type'] === self::PRODUCT_TYPE_SESSION ? get_lang('Session') : get_lang('Course'),
+                'type' => self::PRODUCT_TYPE_SESSION === (int) $sale['product_type'] ? get_lang('Session') : get_lang('Course'),
                 'product_name' => (string) ($sale['product_name'] ?? ''),
                 'reference' => (string) ($sale['reference'] ?? ''),
                 'amount' => $this->getPriceWithCurrencyFromIsoCode((float) ($sale['price'] ?? 0), $this->getCurrency((int) $sale['currency_id'])['iso_code'] ?? ''),
                 'status' => (int) ($sale['status'] ?? 0),
-                'receipt_url' => !empty($sale['invoice']) ? $this->getInvoiceUrl((int) $sale['id'], 0) : null,
             ];
         }
 
@@ -1986,8 +2834,252 @@ class BuyCoursesPlugin extends Plugin
                 'reference' => (string) ($serviceSale['reference'] ?? ''),
                 'amount' => (string) ($serviceSale['service']['total_price'] ?? ''),
                 'status' => (int) ($serviceSale['status'] ?? 0),
-                'receipt_url' => !empty($serviceSale['invoice']) ? $this->getInvoiceUrl((int) $serviceSale['id'], 1) : null,
             ];
+        }
+
+        usort($history, static function (array $left, array $right): int {
+            return strcmp((string) ($right['date'] ?? ''), (string) ($left['date'] ?? ''));
+        });
+
+        return $history;
+    }
+
+    public function getServiceSalePaymentEvents(array $serviceSale): array
+    {
+        $serviceSaleId = (int) ($serviceSale['id'] ?? 0);
+        if ($serviceSaleId <= 0) {
+            return [];
+        }
+
+        $currency = $this->getCurrency((int) ($serviceSale['currency_id'] ?? 0));
+        if (empty($currency) || empty($currency['iso_code'])) {
+            $currency = $this->getSelectedCurrency();
+        }
+        $defaultCurrency = strtoupper(trim((string) ($currency['iso_code'] ?? '')));
+        $baseAmount = (float) ($serviceSale['price'] ?? 0);
+        $events = [];
+        $renewalEvents = [];
+        $seenPaymentKeys = [];
+        $initialAuditFound = false;
+        $initialEventIndex = null;
+        $initialPaymentDate = trim((string) ($serviceSale['buy_date'] ?? ''));
+        $initialPaymentTimestamp = '' !== $initialPaymentDate ? strtotime($initialPaymentDate) : false;
+
+        foreach ($this->getServiceSaleAuditPaymentRows($serviceSaleId) as $auditEntry) {
+            $action = (string) ($auditEntry['action'] ?? '');
+            $auditData = $this->decodeAuditData($auditEntry);
+            $paymentDate = trim((string) ($auditEntry['created_at'] ?? ''));
+
+            if (in_array($action, [self::AUDIT_ACTION_SERVICE_SALE_COMPLETED, self::AUDIT_ACTION_SERVICE_UPGRADE_COMPLETED], true)) {
+                if ($initialAuditFound) {
+                    continue;
+                }
+
+                $initialAuditFound = true;
+                if ('' !== $paymentDate) {
+                    $initialPaymentDate = $paymentDate;
+                    $initialPaymentTimestamp = strtotime($paymentDate);
+                }
+
+                $events[] = [
+                    'audit_id' => (int) ($auditEntry['id'] ?? 0),
+                    'kind' => 'initial',
+                    'date' => $initialPaymentDate,
+                    'amount' => $baseAmount,
+                    'currency' => strtoupper(trim((string) ($auditData['currency'] ?? $defaultCurrency))),
+                    'transaction_id' => trim((string) (
+                        $auditData['transaction_id']
+                        ?? $auditData['charge_id']
+                        ?? ''
+                    )),
+                    'invoice_id' => trim((string) ($auditData['invoice_id'] ?? '')),
+                    'gateway' => strtolower(trim((string) ($auditData['gateway'] ?? $serviceSale['recurring_gateway'] ?? ''))),
+                ];
+                $initialEventIndex = array_key_last($events);
+
+                continue;
+            }
+
+            if (self::AUDIT_ACTION_RENEWAL_PAYMENT_SUCCEEDED !== $action) {
+                continue;
+            }
+
+            $amount = null;
+            if (isset($auditData['amount_paid']) && is_numeric($auditData['amount_paid'])) {
+                $amount = (float) $auditData['amount_paid'];
+            } elseif (isset($auditData['amount']) && is_numeric($auditData['amount'])) {
+                $amount = (float) $auditData['amount'];
+            }
+
+            if (null === $amount) {
+                $amount = (float) ($serviceSale['recurring_amount'] ?? $baseAmount);
+            }
+
+            $gateway = strtolower(trim((string) ($auditData['gateway'] ?? $serviceSale['recurring_gateway'] ?? '')));
+            $transactionId = trim((string) ($auditData['transaction_id'] ?? ''));
+            $eventKey = trim((string) (
+                $auditData['event_id']
+                ?? $auditData['event_key']
+                ?? $transactionId
+            ));
+            $deduplicationKey = '' !== $eventKey
+                ? $gateway.':'.$eventKey
+                : 'audit:'.(int) ($auditEntry['id'] ?? 0);
+
+            if (isset($seenPaymentKeys[$deduplicationKey])) {
+                continue;
+            }
+            $seenPaymentKeys[$deduplicationKey] = true;
+
+            $billingReason = strtolower(trim((string) ($auditData['billing_reason'] ?? '')));
+            $renewalEvents[] = [
+                'audit_id' => (int) ($auditEntry['id'] ?? 0),
+                'kind' => 'renewal',
+                'date' => $paymentDate,
+                'amount' => $amount,
+                'currency' => strtoupper(trim((string) ($auditData['currency'] ?? $defaultCurrency))),
+                'transaction_id' => $transactionId,
+                'invoice_id' => trim((string) ($auditData['invoice_id'] ?? '')),
+                'gateway' => $gateway,
+                'billing_reason' => $billingReason,
+            ];
+        }
+
+        $basePaymentCollected = self::SERVICE_STATUS_COMPLETED === (int) ($serviceSale['status'] ?? self::SERVICE_STATUS_PENDING)
+            || (int) ($serviceSale['upgraded_to_sale_id'] ?? 0) > 0
+            || $initialAuditFound;
+
+        if ($basePaymentCollected && !$initialAuditFound) {
+            $events[] = [
+                'audit_id' => 0,
+                'kind' => 'initial',
+                'date' => $initialPaymentDate,
+                'amount' => $baseAmount,
+                'currency' => $defaultCurrency,
+                'transaction_id' => trim((string) ($serviceSale['gateway_transaction_id'] ?? '')),
+                'invoice_id' => '',
+                'gateway' => strtolower(trim((string) ($serviceSale['recurring_gateway'] ?? ''))),
+            ];
+            $initialEventIndex = array_key_last($events);
+        }
+
+        $stripeInitialChargeMatched = false;
+        foreach ($renewalEvents as $renewalEvent) {
+            $isInitialStripeCharge = false;
+
+            if ($basePaymentCollected && 'stripe' === $renewalEvent['gateway']) {
+                if ('subscription_create' === $renewalEvent['billing_reason']) {
+                    $isInitialStripeCharge = true;
+                } elseif (!$stripeInitialChargeMatched
+                    && '' === $renewalEvent['billing_reason']
+                    && false !== $initialPaymentTimestamp
+                    && '' !== $renewalEvent['date']
+                    && abs((float) $renewalEvent['amount'] - $baseAmount) < 0.005
+                ) {
+                    $renewalTimestamp = strtotime($renewalEvent['date']);
+                    $isInitialStripeCharge = false !== $renewalTimestamp
+                        && abs($renewalTimestamp - $initialPaymentTimestamp) <= 900;
+                }
+            }
+
+            if ($isInitialStripeCharge) {
+                $stripeInitialChargeMatched = true;
+
+                if (null !== $initialEventIndex && isset($events[$initialEventIndex])) {
+                    $events[$initialEventIndex]['transaction_id'] = (string) ($renewalEvent['transaction_id'] ?? $events[$initialEventIndex]['transaction_id']);
+                    $events[$initialEventIndex]['invoice_id'] = (string) ($renewalEvent['invoice_id'] ?? $events[$initialEventIndex]['invoice_id']);
+                    $events[$initialEventIndex]['gateway'] = (string) ($renewalEvent['gateway'] ?? $events[$initialEventIndex]['gateway']);
+                    $events[$initialEventIndex]['currency'] = (string) ($renewalEvent['currency'] ?? $events[$initialEventIndex]['currency']);
+                    if (isset($renewalEvent['amount']) && is_numeric($renewalEvent['amount'])) {
+                        $events[$initialEventIndex]['amount'] = (float) $renewalEvent['amount'];
+                    }
+                    if (0 === (int) ($events[$initialEventIndex]['audit_id'] ?? 0)) {
+                        $events[$initialEventIndex]['audit_id'] = (int) ($renewalEvent['audit_id'] ?? 0);
+                    }
+                }
+
+                continue;
+            }
+
+            unset($renewalEvent['billing_reason']);
+            $events[] = $renewalEvent;
+        }
+
+        usort($events, static function (array $left, array $right): int {
+            return strcmp((string) ($right['date'] ?? ''), (string) ($left['date'] ?? ''));
+        });
+
+        return $events;
+    }
+
+    public function getServiceSalePaymentEvent(int $serviceSaleId, int $auditId): array
+    {
+        $serviceSale = $this->getServiceSale($serviceSaleId);
+        if (empty($serviceSale)) {
+            return [];
+        }
+
+        foreach ($this->getServiceSalePaymentEvents($serviceSale) as $event) {
+            if ((int) ($event['audit_id'] ?? 0) === $auditId) {
+                return $event;
+            }
+        }
+
+        return [];
+    }
+
+    public function getPaymentHistoryForUser(int $userId): array
+    {
+        $history = [];
+        $paymentTypeLabels = $this->getPaymentTypes();
+
+        $sales = Database::select(
+            '*',
+            Database::get_main_table(self::TABLE_SALE),
+            [
+                'where' => [
+                    'user_id = ? AND status = ?' => [$userId, self::SALE_STATUS_COMPLETED],
+                ],
+                'order' => 'date DESC',
+            ]
+        );
+
+        foreach ($sales as $sale) {
+            $currency = $this->getCurrency((int) ($sale['currency_id'] ?? 0));
+            $isoCode = (string) ($currency['iso_code'] ?? '');
+            $history[] = [
+                'date' => (string) ($sale['date'] ?? ''),
+                'type' => self::PRODUCT_TYPE_SESSION === (int) ($sale['product_type'] ?? 0) ? get_lang('Session') : get_lang('Course'),
+                'product_name' => (string) ($sale['product_name'] ?? ''),
+                'reference' => (string) ($sale['reference'] ?? ''),
+                'amount' => $this->getPriceWithCurrencyFromIsoCode((float) ($sale['price'] ?? 0), $isoCode),
+                'payment_method' => (string) ($paymentTypeLabels[(int) ($sale['payment_type'] ?? 0)] ?? ''),
+                'receipt_url' => api_get_path(WEB_PLUGIN_PATH).'BuyCourses/src/receipt.php?sale_id='.(int) ($sale['id'] ?? 0).'&is_service=0',
+            ];
+        }
+
+        foreach ($this->getServiceSales($userId) as $serviceSale) {
+            $paymentMethod = (string) ($paymentTypeLabels[(int) ($serviceSale['payment_type'] ?? 0)] ?? '');
+
+            foreach ($this->getServiceSalePaymentEvents($serviceSale) as $paymentEvent) {
+                $auditId = (int) ($paymentEvent['audit_id'] ?? 0);
+                $amount = (float) ($paymentEvent['amount'] ?? 0);
+                $currencyCode = (string) ($paymentEvent['currency'] ?? '');
+                $receiptUrl = api_get_path(WEB_PLUGIN_PATH).'BuyCourses/src/receipt.php?sale_id='.(int) $serviceSale['id'].'&is_service=1';
+                if ($auditId > 0) {
+                    $receiptUrl .= '&payment_audit_id='.$auditId;
+                }
+
+                $history[] = [
+                    'date' => (string) ($paymentEvent['date'] ?? ''),
+                    'type' => $this->get_lang('Service'),
+                    'product_name' => (string) ($serviceSale['service']['name'] ?? ''),
+                    'reference' => (string) ($serviceSale['reference'] ?? ''),
+                    'amount' => $this->getPriceWithCurrencyFromIsoCode($amount, $currencyCode),
+                    'payment_method' => $paymentMethod,
+                    'receipt_url' => $receiptUrl,
+                ];
+            }
         }
 
         usort($history, static function (array $left, array $right): int {
@@ -2036,12 +3128,18 @@ class BuyCoursesPlugin extends Plugin
         $paypal = 'true' === $this->get('paypal_enable');
         $transfer = 'true' === $this->get('transfer_enable');
         $stripe = 'true' === $this->get('stripe_enable');
+        $btcpay = 'true' === $this->get('btcpay_enable');
+
+        if ($btcpay) {
+            require_once __DIR__.'/btcpay_client.php';
+            $btcpay = BuyCoursesBtcPayClient::isConfigured($this);
+        }
         $culqi = 'true' === $this->get('culqi_enable');
         $cecabank = 'true' === $this->get('cecabank_enable');
         $tpv_redsys = 'true' === $this->get('tpv_redsys_enable');
         $hideFree = 'true' === $this->get('hide_free_text');
 
-        if ($paypal || $transfer || $stripe || $culqi || $cecabank || $tpv_redsys) {
+        if ($paypal || $transfer || $stripe || $btcpay || $culqi || $cecabank || $tpv_redsys) {
             $item = $this->getItemByProduct($productId, $productType);
             $html = '<div class="buycourses-price">';
             if ($item) {
@@ -2254,13 +3352,107 @@ class BuyCoursesPlugin extends Plugin
     }
 
     /**
+     * Save BTCPay Server configuration params.
+     *
+     * Empty secret fields keep the currently stored value so administrators do
+     * not need to re-enter credentials when changing only the URL or Store ID.
+     */
+    public function saveBtcPayParameters(array $params): int
+    {
+        $this->ensureBtcPayAccountTable();
+        $current = $this->getBtcPayParams();
+
+        $apiKey = trim((string) ($params['api_key'] ?? ''));
+        $webhookSecret = trim((string) ($params['webhook_secret'] ?? ''));
+
+        if ('' === $apiKey) {
+            $apiKey = trim((string) ($current['api_key'] ?? ''));
+        }
+
+        if ('' === $webhookSecret) {
+            $webhookSecret = trim((string) ($current['webhook_secret'] ?? ''));
+        }
+
+        return Database::update(
+            Database::get_main_table(self::TABLE_BTCPAY),
+            [
+                'server_url' => rtrim(trim((string) ($params['server_url'] ?? '')), '/'),
+                'store_id' => trim((string) ($params['store_id'] ?? '')),
+                'api_key' => $apiKey,
+                'webhook_secret' => $webhookSecret,
+            ],
+            ['id = ?' => 1]
+        );
+    }
+
+    /**
+     * Gets the stored BTCPay Server params.
+     */
+    public function getBtcPayParams(): array
+    {
+        if (!$this->hasPluginTable(self::TABLE_BTCPAY)) {
+            return [
+                'id' => 0,
+                'server_url' => '',
+                'store_id' => '',
+                'api_key' => '',
+                'webhook_secret' => '',
+            ];
+        }
+
+        $params = Database::select(
+            '*',
+            Database::get_main_table(self::TABLE_BTCPAY),
+            ['id = ?' => 1],
+            'first'
+        );
+
+        return is_array($params) ? $params : [];
+    }
+
+    private function ensureBtcPayAccountTable(): void
+    {
+        $table = Database::get_main_table(self::TABLE_BTCPAY);
+        $connection = Database::getManager()->getConnection();
+        $schemaManager = $connection->createSchemaManager();
+
+        if (!$schemaManager->tablesExist($table)) {
+            Database::query(
+                "CREATE TABLE $table (
+                    id int unsigned NOT NULL AUTO_INCREMENT,
+                    server_url varchar(2048) NOT NULL,
+                    store_id varchar(255) NOT NULL,
+                    api_key varchar(512) NOT NULL,
+                    webhook_secret varchar(255) NOT NULL,
+                    PRIMARY KEY (id)
+                )"
+            );
+        }
+
+        $existingId = $connection->createQueryBuilder()
+            ->select('id')
+            ->from($table)
+            ->setMaxResults(1)
+            ->executeQuery()
+            ->fetchOne();
+        if (false === $existingId) {
+            Database::insert($table, [
+                'server_url' => '',
+                'store_id' => '',
+                'api_key' => '',
+                'webhook_secret' => '',
+            ]);
+        }
+    }
+
+    /**
      * Save transfer account information.
      *
      * @param array $params The transfer account
      *
      * @return int Rows affected. Otherwise, return false
      *
-     * @throws \Doctrine\DBAL\Exception
+     * @throws Doctrine\DBAL\Exception
      */
     public function saveTransferAccount(array $params): int
     {
@@ -2310,8 +3502,6 @@ class BuyCoursesPlugin extends Plugin
     /**
      * Get a list of transfer accounts.
      *
-     * @return array
-     *
      * @throws Exception
      */
     public function getTransferAccounts(): array
@@ -2325,7 +3515,7 @@ class BuyCoursesPlugin extends Plugin
     /**
      * Remove a transfer account.
      *
-     * @param  int  $id  The transfer account ID
+     * @param int $id The transfer account ID
      *
      * @return int Rows affected. Otherwise, return false
      *
@@ -2363,8 +3553,8 @@ class BuyCoursesPlugin extends Plugin
     /**
      * Get the item data.
      *
-     * @param  int  $productId  The item ID
-     * @param  int  $itemType  The item type
+     * @param int $productId The item ID
+     * @param int $itemType  The item type
      *
      * @throws Exception
      */
@@ -2432,9 +3622,9 @@ class BuyCoursesPlugin extends Plugin
     /**
      * Get the item data.
      *
-     * @param  int  $productId  The item ID
-     * @param  int  $itemType  The item type
-     * @param  array  $coupon  Array with at least 'discount_type' and 'discount_amount' elements
+     * @param int   $productId The item ID
+     * @param int   $itemType  The item type
+     * @param array $coupon    Array with at least 'discount_type' and 'discount_amount' elements
      *
      * @throws Exception
      */
@@ -2812,7 +4002,7 @@ class BuyCoursesPlugin extends Plugin
         return $courseCatalog;
     }
 
-    public function getPriceWithCurrencyFromIsoCode(int|float|string $price, string $isoCode): string
+    public function getPriceWithCurrencyFromIsoCode(float|int|string $price, string $isoCode): string
     {
         $useSymbol = 'true' === $this->get('use_currency_symbol');
         $priceValue = (float) $price;
@@ -2832,7 +4022,8 @@ class BuyCoursesPlugin extends Plugin
      * Get course info.
      *
      * @return array
-     * @throws \Doctrine\ORM\NonUniqueResultException
+     *
+     * @throws NonUniqueResultException
      */
     public function getCourseInfo(int $courseId, ?array $coupon = null)
     {
@@ -2985,7 +4176,7 @@ class BuyCoursesPlugin extends Plugin
     /**
      * Get course info.
      *
-     * @throws \Doctrine\ORM\NonUniqueResultException
+     * @throws NonUniqueResultException
      */
     public function getSubscriptionCourseInfo(int $courseId, ?array $coupon = null): array
     {
@@ -3140,6 +4331,7 @@ class BuyCoursesPlugin extends Plugin
                 self::PAYMENT_TYPE_TPV_REDSYS,
                 self::PAYMENT_TYPE_STRIPE,
                 self::PAYMENT_TYPE_TPV_CECABANK,
+                self::PAYMENT_TYPE_BTCPAY,
             ]
         )
         ) {
@@ -3151,6 +4343,14 @@ class BuyCoursesPlugin extends Plugin
 
         if (empty($item)) {
             return null;
+        }
+
+        if (self::PAYMENT_TYPE_BTCPAY === $paymentType) {
+            require_once __DIR__.'/btcpay_client.php';
+
+            if ('true' !== $this->get('btcpay_enable') || !BuyCoursesBtcPayClient::isConfigured($this)) {
+                return null;
+            }
         }
 
         $productName = '';
@@ -3186,6 +4386,7 @@ class BuyCoursesPlugin extends Plugin
             } elseif (self::COUPON_DISCOUNT_TYPE_PERCENTAGE == $coupon['discount_type']) {
                 $couponDiscount = ($item['price'] * $coupon['discount_amount']) / 100;
             }
+            $couponDiscount = min($couponDiscount, (float) $item['price']);
             $priceWithoutDiscount = $item['price'];
         }
         $item['price'] -= $couponDiscount;
@@ -3279,39 +4480,6 @@ class BuyCoursesPlugin extends Plugin
                 'where' => ['reference = ?' => $reference],
             ],
             'first'
-        );
-    }
-
-    /**
-     * Get a list of sales by the payment type.
-     *
-     * @param int $paymentType The payment type to filter (default : Paypal)
-     *
-     * @return array The sale list. Otherwise, return false
-     */
-    public function getSaleListByPaymentType(int $paymentType = self::PAYMENT_TYPE_PAYPAL)
-    {
-        $saleTable = Database::get_main_table(self::TABLE_SALE);
-        $currencyTable = Database::get_main_table(self::TABLE_CURRENCY);
-        $userTable = Database::get_main_table(TABLE_MAIN_USER);
-
-        $innerJoins = "
-            INNER JOIN $currencyTable c ON s.currency_id = c.id
-            INNER JOIN $userTable u ON s.user_id = u.id
-        ";
-
-        return Database::select(
-            ['c.iso_code', 'u.firstname', 'u.lastname', 's.*'],
-            "$saleTable s $innerJoins",
-            [
-                'where' => [
-                    's.payment_type = ? AND s.status = ?' => [
-                        $paymentType,
-                        self::SALE_STATUS_COMPLETED,
-                    ],
-                ],
-                'order' => 'id DESC',
-            ]
         );
     }
 
@@ -3417,7 +4585,15 @@ class BuyCoursesPlugin extends Plugin
         switch ($sale['product_type']) {
             case self::PRODUCT_TYPE_COURSE:
                 $course = api_get_course_info_by_id($sale['product_id']);
-                $saleIsCompleted = CourseManager::subscribeUser($sale['user_id'], $course['code']);
+
+                if (empty($course) || empty($course['real_id'])) {
+                    return false;
+                }
+
+                $saleIsCompleted = CourseManager::subscribeUser(
+                    (int) $sale['user_id'],
+                    (int) $course['real_id']
+                );
 
                 break;
 
@@ -3445,19 +4621,26 @@ class BuyCoursesPlugin extends Plugin
     }
 
     /**
-     * Update sale status to canceled.
+     * Update sale status to canceled (pending sales only).
      *
      * @param int $saleId The sale ID
      */
     public function cancelSale(int $saleId): void
     {
+        $sale = $this->getSale($saleId);
+        // Only a pending sale can be cancelled: a completed (paid) one keeps its status, whatever failure or
+        // return page asks for the cancellation afterwards.
+        if (empty($sale) || self::SALE_STATUS_PENDING !== (int) $sale['status']) {
+            return;
+        }
+
         $this->updateSaleStatus($saleId, self::SALE_STATUS_CANCELED);
     }
 
     /**
      * Get payment types.
      */
-    public function getPaymentTypes(bool $onlyActive = false): array
+    public function getPaymentTypes(bool $onlyActive = false, bool $includeBtcPay = false): array
     {
         $types = [
             self::PAYMENT_TYPE_PAYPAL => 'PayPal',
@@ -3466,6 +4649,7 @@ class BuyCoursesPlugin extends Plugin
             self::PAYMENT_TYPE_TPV_REDSYS => $this->get_lang('TpvPayment'),
             self::PAYMENT_TYPE_STRIPE => 'Stripe',
             self::PAYMENT_TYPE_TPV_CECABANK => $this->get_lang('TpvCecabank'),
+            self::PAYMENT_TYPE_BTCPAY => 'BTCPay Server',
         ];
 
         if (!$onlyActive) {
@@ -3496,6 +4680,16 @@ class BuyCoursesPlugin extends Plugin
 
         if ('true' !== $this->get('cecabank_enable')) {
             unset($types[self::PAYMENT_TYPE_TPV_CECABANK]);
+        }
+
+        if (!$includeBtcPay || 'true' !== $this->get('btcpay_enable')) {
+            unset($types[self::PAYMENT_TYPE_BTCPAY]);
+        } else {
+            require_once __DIR__.'/btcpay_client.php';
+
+            if (!BuyCoursesBtcPayClient::isConfigured($this)) {
+                unset($types[self::PAYMENT_TYPE_BTCPAY]);
+            }
         }
 
         return $types;
@@ -3604,105 +4798,6 @@ class BuyCoursesPlugin extends Plugin
                 'order' => 'id DESC',
             ]
         );
-    }
-
-    /**
-     * Get the list statuses for sales.
-     *
-     * @return array
-     *
-     * @throws Exception
-     */
-    public function getSaleListReport(?string $dateStart = null, ?string $dateEnd = null)
-    {
-        $saleTable = Database::get_main_table(self::TABLE_SALE);
-        $currencyTable = Database::get_main_table(self::TABLE_CURRENCY);
-        $userTable = Database::get_main_table(TABLE_MAIN_USER);
-        $innerJoins = "
-            INNER JOIN $currencyTable c ON s.currency_id = c.id
-            INNER JOIN $userTable u ON s.user_id = u.id
-        ";
-        $list = Database::select(
-            ['c.iso_code', 'u.firstname', 'u.lastname', 'u.email', 's.*'],
-            "$saleTable s $innerJoins",
-            [
-                'order' => 'id DESC',
-            ]
-        );
-        $listExportTemp = [];
-        $listExport = [];
-        $textStatus = null;
-        $paymentTypes = $this->getPaymentTypes();
-        $productTypes = $this->getProductTypes();
-        foreach ($list as $item) {
-            $statusSaleOrder = $item['status'];
-
-            switch ($statusSaleOrder) {
-                case 0:
-                    $textStatus = $this->get_lang('SaleStatusPending');
-
-                    break;
-
-                case 1:
-                    $textStatus = $this->get_lang('SaleStatusCompleted');
-
-                    break;
-
-                case -1:
-                    $textStatus = $this->get_lang('SaleStatusCanceled');
-
-                    break;
-            }
-            $dateFilter = new DateTime($item['date']);
-            $listExportTemp[] = [
-                'id' => $item['id'],
-                'reference' => $item['reference'],
-                'status' => $textStatus,
-                'status_filter' => $item['status'],
-                'date' => $dateFilter->format('Y-m-d'),
-                'order_time' => $dateFilter->format('H:i:s'),
-                'price' => $item['iso_code'].' '.$item['price'],
-                'product_type' => $productTypes[$item['product_type']],
-                'product_name' => $item['product_name'],
-                'payment_type' => $paymentTypes[$item['payment_type']],
-                'complete_user_name' => api_get_person_name($item['firstname'], $item['lastname']),
-                'email' => $item['email'],
-            ];
-        }
-        $listExport[] = [
-            get_lang('Number'),
-            $this->get_lang('OrderStatus'),
-            $this->get_lang('OrderDate'),
-            $this->get_lang('OrderTime'),
-            $this->get_lang('PaymentMethod'),
-            $this->get_lang('SalePrice'),
-            $this->get_lang('ProductType'),
-            $this->get_lang('ProductName'),
-            $this->get_lang('UserName'),
-            get_lang('Email'),
-        ];
-        // Validation Export
-        $dateStart = strtotime($dateStart);
-        $dateEnd = strtotime($dateEnd);
-        foreach ($listExportTemp as $item) {
-            $dateFilter = strtotime($item['date']);
-            if (($dateFilter >= $dateStart) && ($dateFilter <= $dateEnd)) {
-                $listExport[] = [
-                    'id' => $item['id'],
-                    'status' => $item['status'],
-                    'date' => $item['date'],
-                    'order_time' => $item['order_time'],
-                    'payment_type' => $item['payment_type'],
-                    'price' => $item['price'],
-                    'product_type' => $item['product_type'],
-                    'product_name' => $item['product_name'],
-                    'complete_user_name' => $item['complete_user_name'],
-                    'email' => $item['email'],
-                ];
-            }
-        }
-
-        return $listExport;
     }
 
     /**
@@ -3876,10 +4971,11 @@ class BuyCoursesPlugin extends Plugin
      * Get a list of sales by the user id.
      *
      * @param int $id The user id
+     * @param int $status Sale status to query, default to COMPLETED}
      *
      * @return array The sale list. Otherwise, return false
      */
-    public function getSaleListByUserId(int $id)
+    public function getSaleListByUserId(int $id, int $status = self::SALE_STATUS_COMPLETED)
     {
         if (empty($id)) {
             return [];
@@ -3899,7 +4995,7 @@ class BuyCoursesPlugin extends Plugin
             "$saleTable s $innerJoins",
             [
                 'where' => [
-                    'u.id = ? AND s.status = ?' => [(int) $id, self::SALE_STATUS_COMPLETED],
+                    'u.id = ? AND s.status = ?' => [(int) $id, $status],
                 ],
                 'order' => 'id DESC',
             ]
@@ -3995,6 +5091,7 @@ class BuyCoursesPlugin extends Plugin
             'visible' => false,
             'currency' => empty($defaultCurrency) ? null : $defaultCurrency['iso_code'],
             'price' => 0.00,
+            'old_price' => 0.00,
             'tax_perc' => null,
         ];
 
@@ -4005,6 +5102,7 @@ class BuyCoursesPlugin extends Plugin
             $courseItem['visible'] = true;
             $courseItem['currency'] = $item['iso_code'];
             $courseItem['price'] = $item['price'];
+            $courseItem['old_price'] = $item['old_price'];
             $courseItem['tax_perc'] = $item['tax_perc'];
         }
 
@@ -4158,7 +5256,7 @@ class BuyCoursesPlugin extends Plugin
             $itemData,
             [
                 'product_id = ? AND ' => $productId,
-                'product_type' => $productType,
+                'product_type = ?' => $productType,
             ]
         );
     }
@@ -4690,7 +5788,7 @@ class BuyCoursesPlugin extends Plugin
 
             $content = $pluginsFilesystem->read($this->getServiceImageStoragePath($sourceImageName));
             $pluginsFilesystem->write($this->getServiceImageStoragePath($targetImageName), $content);
-        } catch (\Throwable) {
+        } catch (Throwable) {
             return false;
         }
 
@@ -4833,6 +5931,21 @@ class BuyCoursesPlugin extends Plugin
      */
     public function deleteService(int $id)
     {
+        // The history of paid sales must survive: a service with a completed sale is refused (disable it instead).
+        $completedSales = (int) Container::getEntityManager()->getConnection()->createQueryBuilder()
+            ->select('COUNT(*)')
+            ->from(Database::get_main_table(self::TABLE_SERVICES_SALE))
+            ->where('service_id = :serviceId')
+            ->andWhere('status = :status')
+            ->setParameter('serviceId', $id)
+            ->setParameter('status', self::SERVICE_STATUS_COMPLETED)
+            ->executeQuery()
+            ->fetchOne()
+        ;
+        if ($completedSales > 0) {
+            return false;
+        }
+
         Database::delete(
             Database::get_main_table(self::TABLE_SERVICES_SALE),
             ['service_id = ?' => $id]
@@ -4859,6 +5972,7 @@ class BuyCoursesPlugin extends Plugin
         }
 
         $product['price'] = isset($product['price']) ? (float) $product['price'] : 0.0;
+        $product['old_price'] = isset($product['old_price']) ? (float) $product['old_price'] : 0.0;
         $product['tax_perc'] = isset($product['tax_perc']) && '' !== (string) $product['tax_perc']
             ? (int) $product['tax_perc']
             : null;
@@ -4879,6 +5993,7 @@ class BuyCoursesPlugin extends Plugin
                 $couponDiscount = ($product['price'] * $discountAmount) / 100;
             }
 
+            $couponDiscount = min($couponDiscount, (float) $product['price']);
             $product['price_without_discount'] = (float) $product['price'];
         }
 
@@ -4909,6 +6024,10 @@ class BuyCoursesPlugin extends Plugin
 
         $product['price_formatted'] = $this->getPriceWithCurrencyFromIsoCode(
             (float) $product['price'],
+            $product['iso_code']
+        );
+        $product['old_price_formatted'] = $this->getPriceWithCurrencyFromIsoCode(
+            (float) $product['old_price'],
             $product['iso_code']
         );
 
@@ -4947,7 +6066,7 @@ class BuyCoursesPlugin extends Plugin
         $userTable = Database::get_main_table(TABLE_MAIN_USER);
         $conditions = ['WHERE' => ['s.id = ?' => $id]];
         $showData = 'first';
-        $innerJoins = "INNER JOIN $userTable u ON s.owner_id = u.id";
+        $innerJoins = "LEFT JOIN $userTable u ON s.owner_id = u.id";
         $currency = $this->getSelectedCurrency();
         $isoCode = $currency['iso_code'];
         $service = Database::select(
@@ -4957,6 +6076,10 @@ class BuyCoursesPlugin extends Plugin
             $showData
         );
 
+        if (empty($service)) {
+            return [];
+        }
+
         $service['iso_code'] = $isoCode;
         $globalParameters = $this->getGlobalParameters();
 
@@ -4964,7 +6087,7 @@ class BuyCoursesPlugin extends Plugin
 
         $service['tax_name'] = $globalParameters['tax_name'];
         $service['tax_enable'] = $this->checkTaxEnabledInProduct(self::TAX_APPLIES_TO_ONLY_SERVICES);
-        $service['owner_name'] = api_get_person_name($service['firstname'], $service['lastname']);
+        $service['owner_name'] = api_get_person_name($service['firstname'] ?? '', $service['lastname'] ?? '');
         $service['image'] = $this->getServiceImageUrl($service['image'] ?? null);
         $service['benefit_configurations'] = $this->getServiceBenefitConfigurations($id);
 
@@ -5160,6 +6283,7 @@ class BuyCoursesPlugin extends Plugin
 
                 if ($this->isServiceUpsaleAncestorOf($activeServiceId, $otherActiveServiceId)) {
                     $hasHigherActiveDescendant = true;
+
                     break;
                 }
             }
@@ -5299,6 +6423,16 @@ class BuyCoursesPlugin extends Plugin
             === (int) ($sourceSale['recurring_payment'] ?? self::SERVICE_RECURRING_PAYMENT_DISABLED)
             && '' !== $sourceRecurringProfileId;
         $sourceDateEnd = (string) ($sourceSale['date_end'] ?? '');
+        $sourceDurationDays = (int) ($sourceSale['service']['duration_days'] ?? $sourceSale['duration_days'] ?? 0);
+        $targetDurationDays = (int) ($targetService['duration_days'] ?? 0);
+        $sourceCurrency = $this->getCurrency((int) ($sourceSale['currency_id'] ?? 0));
+        $sourceCurrencyCode = strtoupper(trim((string) ($sourceCurrency['iso_code'] ?? '')));
+        $unsupportedPayPalUpgrade = $sourceRecurringEnabled
+            && 'paypal' === $sourceRecurringGateway
+            && ($sourceDurationDays <= 0
+                || $sourceDurationDays !== $targetDurationDays
+                || '' === $sourceCurrencyCode
+                || $sourceCurrencyCode !== strtoupper(trim($isoCode)));
         $sourceDateEndFormatted = '' !== $sourceDateEnd
             ? api_format_date(api_get_local_time($sourceDateEnd), DATE_TIME_FORMAT_LONG_24H)
             : '';
@@ -5351,8 +6485,10 @@ class BuyCoursesPlugin extends Plugin
                 $upgradePriceWithoutTax,
                 $isoCode
             ),
+            'block_reason' => $unsupportedPayPalUpgrade ? 'PayPalUpgradeRequiresSameBillingSchedule' : null,
             'purchasable' => $upgradePriceWithoutTax > 0
-                && (!$sourceRecurringEnabled || null !== $requiredPaymentType),
+                && (!$sourceRecurringEnabled || null !== $requiredPaymentType)
+                && !$unsupportedPayPalUpgrade,
         ];
     }
 
@@ -5516,12 +6652,23 @@ class BuyCoursesPlugin extends Plugin
         }
 
         $dateEnd = (string) ($serviceSale['date_end'] ?? '');
-
-        if ('' === $dateEnd) {
+        if ('' === $dateEnd || strtotime($dateEnd) >= time()) {
             return true;
         }
 
-        return strtotime($dateEnd) >= time();
+        if (self::SERVICE_STATUS_COMPLETED !== $status) {
+            return false;
+        }
+
+        $recurringPayment = (int) ($serviceSale['recurring_payment'] ?? self::SERVICE_RECURRING_PAYMENT_DISABLED);
+        $recurringProfileId = trim((string) ($serviceSale['recurring_profile_id'] ?? ''));
+        $gatewaySubscriptionId = trim((string) ($serviceSale['gateway_subscription_id'] ?? ''));
+        $cancelledAt = trim((string) ($serviceSale['cancelled_at'] ?? ''));
+        $hasRecurringReference = '' !== $recurringProfileId || '' !== $gatewaySubscriptionId;
+
+        return '' === $cancelledAt
+            && self::SERVICE_RECURRING_PAYMENT_CANCELLED !== $recurringPayment
+            && $hasRecurringReference;
     }
 
     private function hasBlockingActiveServiceSale(
@@ -5568,7 +6715,17 @@ class BuyCoursesPlugin extends Plugin
 
             $dateEnd = (string) ($serviceSale['date_end'] ?? '');
             if ('' !== $dateEnd && strtotime($dateEnd) < time()) {
-                continue;
+                $recurringPayment = (int) ($serviceSale['recurring_payment'] ?? self::SERVICE_RECURRING_PAYMENT_DISABLED);
+                $hasRecurringReference = '' !== trim((string) ($serviceSale['recurring_profile_id'] ?? ''))
+                    || '' !== trim((string) ($serviceSale['gateway_subscription_id'] ?? ''));
+                $cancelledAt = trim((string) ($serviceSale['cancelled_at'] ?? ''));
+
+                if (!$hasRecurringReference
+                    || self::SERVICE_RECURRING_PAYMENT_CANCELLED === $recurringPayment
+                    || '' !== $cancelledAt
+                ) {
+                    continue;
+                }
             }
 
             return true;
@@ -5636,23 +6793,29 @@ class BuyCoursesPlugin extends Plugin
     /**
      * List services sales.
      *
-     * @param int $buyerId  buyer id
-     * @param int $status   status
-     * @param int $nodeType The node Type ( User = 1 , Course = 2 , Session = 3 )
-     * @param int $nodeId   the nodeId
+     * @param int    $buyerId    buyer id
+     * @param int    $status     status
+     * @param int    $nodeType   The node Type ( User = 1 , Course = 2 , Session = 3 )
+     * @param int    $nodeId     the nodeId
+     * @param int    $first      Pagination offset
+     * @param int    $pageSize   Pagination page size. 0 means no pagination
+     * @param string $typeResult Optional. 'all' or 'count'
      *
-     * @return array
+     * @return array|int The sale list, or the total row count when $typeResult is 'count'
      */
     public function getServiceSales(
         int $buyerId = 0,
         int $status = 0,
         int $nodeType = 0,
-        int $nodeId = 0
-    ): array {
+        int $nodeId = 0,
+        int $first = 0,
+        int $pageSize = 0,
+        string $typeResult = 'all'
+    ): array|int {
         $servicesTable = Database::get_main_table(self::TABLE_SERVICES);
         $servicesSaleTable = Database::get_main_table(self::TABLE_SERVICES_SALE);
 
-        $defaultOrder = 'ss.id ASC';
+        $defaultOrder = 'id DESC';
         $whereParts = [];
         $whereValues = [];
 
@@ -5673,9 +6836,7 @@ class BuyCoursesPlugin extends Plugin
             $whereValues[] = $nodeId;
         }
 
-        $conditions = [
-            'ORDER' => $defaultOrder,
-        ];
+        $conditions = [];
 
         if (!empty($whereParts)) {
             $conditions['WHERE'] = [
@@ -5683,7 +6844,26 @@ class BuyCoursesPlugin extends Plugin
             ];
         }
 
+        $conditions['ORDER'] = $defaultOrder;
+
+        if ($pageSize > 0) {
+            $conditions['LIMIT'] = "$first, $pageSize";
+        }
+
         $innerJoins = "INNER JOIN $servicesTable s ON ss.service_id = s.id";
+
+        if ('count' === $typeResult) {
+            $countConditions = $conditions;
+            unset($countConditions['ORDER']);
+
+            return Database::select(
+                'DISTINCT ss.id',
+                "$servicesSaleTable ss $innerJoins",
+                $countConditions,
+                'count'
+            );
+        }
+
         $return = Database::select(
             'DISTINCT ss.id',
             "$servicesSaleTable ss $innerJoins",
@@ -5823,81 +7003,6 @@ class BuyCoursesPlugin extends Plugin
         ];
     }
 
-    /**
-     * Set the external recurring profile ID for a service sale.
-     */
-    public function updateRecurringProfileId(int $serviceSaleId, string $recurringProfileId): bool
-    {
-        if ($serviceSaleId <= 0) {
-            return false;
-        }
-
-        $servicesSaleTable = Database::get_main_table(self::TABLE_SERVICES_SALE);
-
-        return false !== Database::update(
-            $servicesSaleTable,
-            ['recurring_profile_id' => $recurringProfileId],
-            ['id = ?' => $serviceSaleId]
-        );
-    }
-
-    /**
-     * Update the recurring payment status for a service sale.
-     */
-    public function updateRecurringPayments(int $serviceSaleId, int $recurringPaymentStatus): bool
-    {
-        if ($serviceSaleId <= 0) {
-            return false;
-        }
-
-        $serviceSaleTable = Database::get_main_table(self::TABLE_SERVICES_SALE);
-
-        return false !== Database::update(
-            $serviceSaleTable,
-            ['recurring_payment' => $recurringPaymentStatus],
-            ['id = ?' => $serviceSaleId]
-        );
-    }
-
-    /**
-     * Update recurring payment metadata for a service sale.
-     */
-    public function updateServiceSaleRecurringData(
-        int $serviceSaleId,
-        int $recurringPaymentStatus,
-        ?string $recurringProfileId = null,
-        ?string $nextChargeDate = null,
-        ?string $cancelledAt = null
-    ): bool {
-        if ($serviceSaleId <= 0) {
-            return false;
-        }
-
-        $allowedValues = [
-            'recurring_payment' => $recurringPaymentStatus,
-        ];
-
-        if (null !== $recurringProfileId) {
-            $allowedValues['recurring_profile_id'] = $recurringProfileId;
-        }
-
-        if (null !== $nextChargeDate) {
-            $allowedValues['next_charge_date'] = $nextChargeDate;
-        }
-
-        if (null !== $cancelledAt) {
-            $allowedValues['cancelled_at'] = $cancelledAt;
-        }
-
-        $serviceSaleTable = Database::get_main_table(self::TABLE_SERVICES_SALE);
-
-        return false !== Database::update(
-            $serviceSaleTable,
-            $allowedValues,
-            ['id = ?' => $serviceSaleId]
-        );
-    }
-
     public function updateServiceSaleGatewayData(int $serviceSaleId, array $gatewayData): bool
     {
         if ($serviceSaleId <= 0) {
@@ -5966,9 +7071,10 @@ class BuyCoursesPlugin extends Plugin
             return [];
         }
 
+        $serviceSaleTable = Database::get_main_table(self::TABLE_SERVICES_SALE);
         $result = Database::select(
             '*',
-            Database::get_main_table(self::TABLE_SERVICES_SALE),
+            $serviceSaleTable,
             [
                 'where' => [
                     'gateway_subscription_id = ?' => $subscriptionId,
@@ -5977,7 +7083,61 @@ class BuyCoursesPlugin extends Plugin
             'first'
         );
 
-        return is_array($result) ? $result : [];
+        if (is_array($result) && !empty($result)) {
+            return $result;
+        }
+
+        $result = Database::select(
+            '*',
+            $serviceSaleTable,
+            [
+                'where' => [
+                    'recurring_profile_id = ?' => $subscriptionId,
+                ],
+            ],
+            'first'
+        );
+
+        if (is_array($result) && !empty($result)) {
+            return $result;
+        }
+
+        if (!$this->hasPluginTable(self::TABLE_AUDIT)) {
+            return [];
+        }
+
+        $auditEntry = Database::select(
+            'object_id',
+            Database::get_main_table(self::TABLE_AUDIT),
+            [
+                'where' => [
+                    'object_type = ? AND data_json LIKE ?' => [
+                        self::AUDIT_OBJECT_SERVICE_SALE,
+                        '%"subscription_id":"'.$subscriptionId.'"%',
+                    ],
+                ],
+                'order' => 'id DESC',
+            ],
+            'first'
+        );
+
+        $serviceSaleId = (int) ($auditEntry['object_id'] ?? 0);
+        if ($serviceSaleId <= 0) {
+            return [];
+        }
+
+        $serviceSale = $this->getServiceSale($serviceSaleId);
+        if (empty($serviceSale)) {
+            return [];
+        }
+
+        $this->updateServiceSaleGatewayData($serviceSaleId, [
+            'recurring_gateway' => 'stripe',
+            'gateway_subscription_id' => $subscriptionId,
+            'recurring_profile_id' => $subscriptionId,
+        ]);
+
+        return $this->getServiceSale($serviceSaleId);
     }
 
     public function wasGatewayEventProcessed(int $serviceSaleId, string $eventId): bool
@@ -6113,6 +7273,11 @@ class BuyCoursesPlugin extends Plugin
         $previousStatus = (int) ($serviceSale['status'] ?? self::SERVICE_STATUS_PENDING);
         if (self::SERVICE_STATUS_CANCELLED === $previousStatus) {
             return true;
+        }
+
+        // A completed (paid) sale is not cancelled by a status flip: its benefits would stay granted.
+        if (self::SERVICE_STATUS_COMPLETED === $previousStatus) {
+            return false;
         }
 
         if (!$this->updateServiceSaleStatus($serviceSaleId, self::SERVICE_STATUS_CANCELLED)) {
@@ -6434,10 +7599,10 @@ class BuyCoursesPlugin extends Plugin
             return false;
         }
 
-        \Stripe\Stripe::setApiKey($secretKey);
-        \Stripe\Stripe::setAppInfo('ChamiloBuyCoursesPlugin');
+        Stripe::setApiKey($secretKey);
+        Stripe::setAppInfo('ChamiloBuyCoursesPlugin');
 
-        $subscription = \Stripe\Subscription::retrieve($subscriptionId);
+        $subscription = Subscription::retrieve($subscriptionId);
         $subscriptionItem = $subscription->items->data[0] ?? null;
         if (null === $subscriptionItem || empty($subscriptionItem->id)) {
             return false;
@@ -6445,7 +7610,7 @@ class BuyCoursesPlugin extends Plugin
 
         $priceId = trim((string) ($targetService['stripe_price_id'] ?? ''));
         if ('' === $priceId) {
-            $product = \Stripe\Product::create([
+            $product = Product::create([
                 'name' => (string) ($targetService['name'] ?? 'BuyCourses service'),
                 'metadata' => [
                     'source' => 'BuyCourses',
@@ -6453,7 +7618,7 @@ class BuyCoursesPlugin extends Plugin
                 ],
             ]);
             $interval = $this->getStripeRecurringInterval((int) ($targetService['duration_days'] ?? 0));
-            $price = \Stripe\Price::create([
+            $price = Price::create([
                 'unit_amount' => (int) round($recurringAmount * 100),
                 'currency' => $currencyCode,
                 'product' => (string) $product->id,
@@ -6466,7 +7631,7 @@ class BuyCoursesPlugin extends Plugin
             $priceId = (string) $price->id;
         }
 
-        $subscription = \Stripe\Subscription::update($subscriptionId, [
+        $subscription = Subscription::update($subscriptionId, [
             'items' => [[
                 'id' => (string) $subscriptionItem->id,
                 'price' => $priceId,
@@ -6510,11 +7675,20 @@ class BuyCoursesPlugin extends Plugin
         $currency = $this->getCurrency((int) ($newServiceSale['currency_id'] ?? 0));
         $currencyCode = strtoupper(trim((string) ($currency['iso_code'] ?? '')));
 
+        $sourceDuration = (int) ($sourceServiceSale['service']['duration_days'] ?? $sourceServiceSale['duration_days'] ?? 0);
+        $targetDuration = (int) ($newServiceSale['service']['duration_days'] ?? 0);
+        $sourceCurrency = $this->getCurrency((int) ($sourceServiceSale['currency_id'] ?? 0));
+        $sourceCurrencyCode = strtoupper(trim((string) ($sourceCurrency['iso_code'] ?? '')));
+
         if ('' === $paypalUsername
             || '' === $paypalPassword
             || '' === $paypalSignature
             || $recurringAmount <= 0
             || '' === $currencyCode
+            || $sourceDuration <= 0
+            || $sourceDuration !== $targetDuration
+            || '' === $sourceCurrencyCode
+            || $sourceCurrencyCode !== $currencyCode
         ) {
             return false;
         }
@@ -6662,7 +7836,7 @@ class BuyCoursesPlugin extends Plugin
                     'status' => 'active',
                     'context_json' => json_encode(
                         $context,
-                        JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES
+                        \JSON_UNESCAPED_UNICODE | \JSON_UNESCAPED_SLASHES
                     ),
                     'updated_at' => $upgradedAt,
                     'last_action' => 'upgraded',
@@ -6697,53 +7871,53 @@ class BuyCoursesPlugin extends Plugin
     ) {
         $servicesTable = Database::get_main_table(self::TABLE_SERVICES);
         $userTable = Database::get_main_table(TABLE_MAIN_USER);
-        $whereConditions = [
-            's.active = 1',
-            's.visibility <> 0',
-        ];
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $qb->from($servicesTable, 's')
+            ->innerJoin('s', $userTable, 'u', 's.owner_id = u.id')
+            ->where('s.active = 1')
+            ->andWhere('s.visibility <> 0')
+        ;
 
         if (!empty($name)) {
-            $safeName = Database::escape_string($name);
-            $whereConditions[] = "s.name LIKE '%$safeName%'";
+            $qb->andWhere('s.name LIKE :name')->setParameter('name', '%'.$name.'%');
         }
 
         if ($min > 0) {
-            $whereConditions[] = 's.price >= '.(int) $min;
+            $qb->andWhere('s.price >= :min')->setParameter('min', (int) $min);
         }
 
         if ($max > 0) {
-            $whereConditions[] = 's.price <= '.(int) $max;
+            $qb->andWhere('s.price <= :max')->setParameter('max', (int) $max);
         }
 
         if ('' !== (string) $appliesTo) {
-            $whereConditions[] = 's.applies_to = '.(int) $appliesTo;
+            $qb->andWhere('s.applies_to = :appliesTo')->setParameter('appliesTo', (int) $appliesTo);
         }
 
         if ('monthly' === $billingCycle) {
-            $whereConditions[] = 's.duration_days > 0';
-            $whereConditions[] = 's.duration_days <= 31';
+            $qb->andWhere('s.duration_days > 0')->andWhere('s.duration_days <= 31');
         } elseif ('yearly' === $billingCycle) {
-            $whereConditions[] = 's.duration_days >= 365';
+            $qb->andWhere('s.duration_days >= 365');
         }
 
-        $from = "$servicesTable s INNER JOIN $userTable u ON s.owner_id = u.id";
-        $where = implode(' AND ', $whereConditions);
-
         if ('count' === $typeResult) {
-            $result = Database::query("SELECT COUNT(*) AS total FROM $from WHERE $where");
-            $row = Database::fetch_assoc($result);
+            $total = $qb->select('COUNT(*) AS total')->executeQuery()->fetchAssociative();
 
-            return (int) ($row['total'] ?? 0);
+            return (int) ($total['total'] ?? 0);
         }
 
         $start = max(0, $start);
         $end = max(1, $end);
-        $result = Database::query(
-            "SELECT s.id FROM $from WHERE $where ORDER BY s.id ASC LIMIT $start, $end"
-        );
+        $rows = $qb->select('s.id')
+            ->orderBy('s.id', 'ASC')
+            ->setFirstResult($start)
+            ->setMaxResults($end)
+            ->executeQuery()
+            ->fetchAllAssociative()
+        ;
 
         $services = [];
-        while ($service = Database::fetch_assoc($result)) {
+        foreach ($rows as $service) {
             $serviceId = (int) ($service['id'] ?? 0);
             if ($serviceId <= 0) {
                 continue;
@@ -6826,7 +8000,6 @@ class BuyCoursesPlugin extends Plugin
             $userId
         );
     }
-
 
     /**
      * Return country options used in the VAT buyer declaration form.
@@ -6978,7 +8151,7 @@ class BuyCoursesPlugin extends Plugin
         $country = $this->normalizeVatCountryCode($buyerCountry);
         $vatNumber = strtoupper(preg_replace('/[^A-Z0-9]/', '', $vatNumber));
 
-        if (2 <= strlen($vatNumber)) {
+        if (strlen($vatNumber) >= 2) {
             $prefix = $this->normalizeVatCountryCode(substr($vatNumber, 0, 2));
             if ($prefix === $country) {
                 $vatNumber = substr($vatNumber, 2);
@@ -7003,11 +8176,11 @@ class BuyCoursesPlugin extends Plugin
 
             if (false !== $ch) {
                 curl_setopt_array($ch, [
-                    CURLOPT_RETURNTRANSFER => true,
-                    CURLOPT_FOLLOWLOCATION => false,
-                    CURLOPT_CONNECTTIMEOUT => 5,
-                    CURLOPT_TIMEOUT => 15,
-                    CURLOPT_HTTPHEADER => [
+                    \CURLOPT_RETURNTRANSFER => true,
+                    \CURLOPT_FOLLOWLOCATION => false,
+                    \CURLOPT_CONNECTTIMEOUT => 5,
+                    \CURLOPT_TIMEOUT => 15,
+                    \CURLOPT_HTTPHEADER => [
                         'Accept: application/json',
                         'User-Agent: Chamilo-BuyCourses/1.0',
                     ],
@@ -7015,7 +8188,7 @@ class BuyCoursesPlugin extends Plugin
 
                 $response = curl_exec($ch);
                 $curlError = curl_error($ch);
-                $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                $httpCode = (int) curl_getinfo($ch, \CURLINFO_HTTP_CODE);
                 curl_close($ch);
 
                 if (is_string($response) && '' !== trim($response) && $httpCode >= 200 && $httpCode < 300) {
@@ -7059,8 +8232,6 @@ class BuyCoursesPlugin extends Plugin
 
         return ['', implode(' | ', array_filter($errors))];
     }
-
-
 
     /**
      * Some VIES userError values mean temporary unavailability, not an invalid VAT number.
@@ -7146,7 +8317,8 @@ class BuyCoursesPlugin extends Plugin
         $valid = null;
         foreach (['isValid', 'valid'] as $key) {
             if (array_key_exists($key, $decoded)) {
-                $valid = filter_var($decoded[$key], FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+                $valid = filter_var($decoded[$key], \FILTER_VALIDATE_BOOLEAN, \FILTER_NULL_ON_FAILURE);
+
                 break;
             }
         }
@@ -7403,7 +8575,7 @@ class BuyCoursesPlugin extends Plugin
         }
 
         foreach ($candidates as $candidate) {
-            if (filter_var($candidate, FILTER_VALIDATE_IP)) {
+            if (filter_var($candidate, \FILTER_VALIDATE_IP)) {
                 return $candidate;
             }
         }
@@ -7416,14 +8588,14 @@ class BuyCoursesPlugin extends Plugin
      */
     private function isPrivateOrLocalIpAddress(string $ipAddress): bool
     {
-        if ('' === trim($ipAddress) || !filter_var($ipAddress, FILTER_VALIDATE_IP)) {
+        if ('' === trim($ipAddress) || !filter_var($ipAddress, \FILTER_VALIDATE_IP)) {
             return true;
         }
 
         return false === filter_var(
             $ipAddress,
-            FILTER_VALIDATE_IP,
-            FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
+            \FILTER_VALIDATE_IP,
+            \FILTER_FLAG_NO_PRIV_RANGE | \FILTER_FLAG_NO_RES_RANGE
         );
     }
 
@@ -7449,7 +8621,7 @@ class BuyCoursesPlugin extends Plugin
             'error' => '',
         ];
 
-        if ('' === $ipAddress || !filter_var($ipAddress, FILTER_VALIDATE_IP)) {
+        if ('' === $ipAddress || !filter_var($ipAddress, \FILTER_VALIDATE_IP)) {
             return array_merge($result, [
                 'status' => 'missing_ip',
                 'error' => 'Buyer IP address is missing or invalid.',
@@ -7492,13 +8664,13 @@ class BuyCoursesPlugin extends Plugin
             $ch = curl_init($url);
             if (false !== $ch) {
                 curl_setopt_array($ch, [
-                    CURLOPT_RETURNTRANSFER => true,
-                    CURLOPT_TIMEOUT => 10,
-                    CURLOPT_USERPWD => $accountId.':'.$licenseKey,
-                    CURLOPT_HTTPHEADER => ['Accept: application/json'],
+                    \CURLOPT_RETURNTRANSFER => true,
+                    \CURLOPT_TIMEOUT => 10,
+                    \CURLOPT_USERPWD => $accountId.':'.$licenseKey,
+                    \CURLOPT_HTTPHEADER => ['Accept: application/json'],
                 ]);
                 $response = curl_exec($ch);
-                $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                $httpCode = (int) curl_getinfo($ch, \CURLINFO_HTTP_CODE);
                 $curlError = curl_error($ch);
                 curl_close($ch);
 
@@ -7645,16 +8817,8 @@ class BuyCoursesPlugin extends Plugin
 
         $table = Database::get_main_table(TABLE_EXTRA_FIELD_VALUES);
         $valueColumn = $this->getExtraFieldValueColumn();
-        $escapedValue = Database::escape_string($value);
 
-        $checkSql = "SELECT id
-            FROM $table
-            WHERE field_id = $extraFieldId
-              AND item_id = $userId
-            LIMIT 1";
-        $checkResult = Database::query($checkSql);
-
-        if ($checkResult && Database::num_rows($checkResult) > 0) {
+        if ($this->hasExtraFieldValueRow($table, $extraFieldId, $userId)) {
             $updateData = [
                 $valueColumn => $value,
             ];
@@ -7699,14 +8863,9 @@ class BuyCoursesPlugin extends Plugin
     /**
      * Register a Service sale.
      *
-     * @param int $serviceId   The service ID
-     * @param int $paymentType The payment type
-     * @param int $infoSelect  The ID for Service Type
-     * @param int|null  $couponId
-     *
      * @return int|bool
      *
-     * @throws \Doctrine\DBAL\Exception
+     * @throws Doctrine\DBAL\Exception
      */
     /**
      * Resolve the tax/VAT to apply to a sale.
@@ -7719,11 +8878,11 @@ class BuyCoursesPlugin extends Plugin
      * $normalizedBuyer is passed by reference because the VIES lookup enriches it with the
      * validation result and any business name/address returned by VIES.
      *
-     * @param float      $netPrice        Price after discount, before tax
-     * @param int|null   $productTaxPerc  Product-level tax rate (null means "use global")
-     * @param int        $taxCategory     One of the TAX_APPLIES_TO_* constants for this product
-     * @param array      $normalizedBuyer Buyer data already passed through normalizeVatBuyerData()
-     * @param array      $globalParameters Plugin global parameters (seller/tax configuration)
+     * @param float    $netPrice         Price after discount, before tax
+     * @param int|null $productTaxPerc   Product-level tax rate (null means "use global")
+     * @param int      $taxCategory      One of the TAX_APPLIES_TO_* constants for this product
+     * @param array    $normalizedBuyer  Buyer data already passed through normalizeVatBuyerData()
+     * @param array    $globalParameters Plugin global parameters (seller/tax configuration)
      *
      * @return array{price: float, price_without_tax: float|null, tax_perc: float|null, tax_amount: float, vat_treatment: array, vat_evidence: array, buyer_ip: string, buyer_ip_country: string}
      */
@@ -7816,11 +8975,11 @@ class BuyCoursesPlugin extends Plugin
             'buyer_business_address' => $normalizedBuyer['buyer_business_address'] ?: null,
             'vat_treatment' => $vat['vat_treatment']['treatment'] ?? 'pending_vat_calculation',
             'vat_rate' => $vat['vat_treatment']['vat_rate'] ?? null,
-            'vat_evidence_json' => json_encode($vat['vat_evidence'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),
+            'vat_evidence_json' => json_encode($vat['vat_evidence'], \JSON_UNESCAPED_UNICODE | \JSON_UNESCAPED_SLASHES),
         ];
     }
 
-    public function registerServiceSale(int $serviceId, int $paymentType, int $infoSelect, ?int $couponId = null, array $vatBuyerData = []): int|bool
+    public function registerServiceSale(int $serviceId, int $paymentType, int $infoSelect, ?int $couponId = null, array $vatBuyerData = []): bool|int
     {
         $this->lastServiceSaleError = '';
         $this->lastServiceSaleWasReused = false;
@@ -7867,6 +9026,12 @@ class BuyCoursesPlugin extends Plugin
             return false;
         }
 
+        if ($this->hasPendingServiceSale($userId, $serviceId, $nodeType, $nodeId)) {
+            $this->lastServiceSaleError = $this->get_lang('PendingServicePurchaseAlreadyExists');
+
+            return false;
+        }
+
         $coupon = null;
         if (null !== $couponId) {
             $coupon = $this->getCouponService($couponId, $serviceId);
@@ -7898,7 +9063,9 @@ class BuyCoursesPlugin extends Plugin
 
         if (null !== $upgradeOffer) {
             if (empty($upgradeOffer['purchasable'])) {
-                $this->lastServiceSaleError = $this->get_lang('UpgradePriceMustBePositive');
+                $this->lastServiceSaleError = $this->get_lang(
+                    (string) ($upgradeOffer['block_reason'] ?? 'UpgradePriceMustBePositive')
+                );
 
                 return false;
             }
@@ -8123,7 +9290,7 @@ class BuyCoursesPlugin extends Plugin
             'seller_annual_eu_tbe_turnover' => isset($params['seller_annual_eu_tbe_turnover'])
                 ? (float) $params['seller_annual_eu_tbe_turnover']
                 : (float) $defaultParams['seller_annual_eu_tbe_turnover'],
-            'vat_geoip_provider' => in_array(($params['vat_geoip_provider'] ?? $defaultParams['vat_geoip_provider']), ['none', 'maxmind_web_service'], true)
+            'vat_geoip_provider' => in_array($params['vat_geoip_provider'] ?? $defaultParams['vat_geoip_provider'], ['none', 'maxmind_web_service'], true)
                 ? ($params['vat_geoip_provider'] ?? $defaultParams['vat_geoip_provider'])
                 : 'none',
             'vat_maxmind_account_id' => trim((string) ($params['vat_maxmind_account_id'] ?? $defaultParams['vat_maxmind_account_id'])),
@@ -8456,11 +9623,13 @@ class BuyCoursesPlugin extends Plugin
     {
         $couponTable = Database::get_main_table(self::TABLE_COUPON);
 
-        $sql = "UPDATE $couponTable
-        SET delivered = delivered+1
-        WHERE id = $couponId";
-
-        Database::query($sql);
+        Container::getEntityManager()->getConnection()->createQueryBuilder()
+            ->update($couponTable)
+            ->set('delivered', 'delivered + 1')
+            ->where('id = :couponId')
+            ->setParameter('couponId', $couponId)
+            ->executeStatement()
+        ;
     }
 
     /**
@@ -8500,11 +9669,17 @@ class BuyCoursesPlugin extends Plugin
     /**
      * Get the coupon data.
      *
+     * @param bool $checkUsageLimit Refuse a coupon whose usage cap (times_applied, 0 = unlimited) is reached. Only
+     *                              the checks made before a sale is registered use it: the confirmation pages look
+     *                              the coupon up again after "delivered" was increased by that very sale.
+     *
      * @return array The coupon data
      */
-    public function getCoupon(int $couponId, int $productType, int $productId)
+    public function getCoupon(int $couponId, int $productType, int $productId, bool $checkUsageLimit = false)
     {
-        return $this->getDataCoupon($couponId, $productType, $productId);
+        return $this->rejectRestrictedCouponForCurrentUser(
+            $this->getDataCoupon($couponId, $productType, $productId, $checkUsageLimit)
+        );
     }
 
     /**
@@ -8518,7 +9693,12 @@ class BuyCoursesPlugin extends Plugin
      */
     public function getCouponByCode(string $couponCode, ?int $productType = null, ?int $productId = null)
     {
-        return $this->getDataCouponByCode($couponCode, $productType, $productId);
+        $coupon = $this->getDataCouponByCode($couponCode, $productType, $productId);
+        if (null === $productType || null === $productId) {
+            return is_array($coupon) ? $coupon : [];
+        }
+
+        return $this->rejectRestrictedCouponForCurrentUser($coupon);
     }
 
     /**
@@ -8529,9 +9709,11 @@ class BuyCoursesPlugin extends Plugin
      *
      * @return array The coupon data
      */
-    public function getCouponService(int $couponId, int $serviceId)
+    public function getCouponService(int $couponId, int $serviceId, bool $checkUsageLimit = false)
     {
-        return $this->getDataCouponService($couponId, $serviceId);
+        return $this->rejectRestrictedCouponForCurrentUser(
+            $this->getDataCouponService($couponId, $serviceId, $checkUsageLimit)
+        );
     }
 
     /**
@@ -8544,7 +9726,9 @@ class BuyCoursesPlugin extends Plugin
      */
     public function getCouponServiceByCode(string $couponCode, int $serviceId)
     {
-        return $this->getDataCouponServiceByCode($couponCode, $serviceId);
+        return $this->rejectRestrictedCouponForCurrentUser(
+            $this->getDataCouponServiceByCode($couponCode, $serviceId)
+        );
     }
 
     public function getServiceSaleCouponUsage(int $serviceSaleId): array
@@ -8675,6 +9859,40 @@ class BuyCoursesPlugin extends Plugin
     }
 
     /**
+     * Price as an integer number of cents (the unit the gateways use), rounded so that float products such as
+     * 19.99 * 100 = 1998.9999999999998 give 1999.
+     *
+     * @param float|int|string $price
+     */
+    public static function priceToCents($price): int
+    {
+        return (int) round((float) $price * 100);
+    }
+
+    /**
+     * True when the amount a gateway returned (in cents, as a string of digits) is exactly the price of the sale.
+     * A valid gateway signature only proves the gateway charged that amount, not that it is what the sale costs.
+     * Integer comparison on purpose, never float equality; free sales never match (nothing is charged for them).
+     *
+     * @param float|int|string|null $gatewayCents
+     */
+    public static function gatewayAmountMatchesSale($gatewayCents, array $sale): bool
+    {
+        if (!is_string($gatewayCents) && !is_int($gatewayCents)) {
+            return false;
+        }
+
+        $gatewayCents = trim((string) $gatewayCents);
+        if ('' === $gatewayCents || !ctype_digit($gatewayCents)) {
+            return false;
+        }
+
+        $saleCents = self::priceToCents($sale['price'] ?? 0);
+
+        return $saleCents > 0 && (int) $gatewayCents === $saleCents;
+    }
+
+    /**
      * @return array
      */
     public function getCecabankSignature(string $saleReference, float $price)
@@ -8774,6 +9992,7 @@ class BuyCoursesPlugin extends Plugin
             } elseif (self::COUPON_DISCOUNT_TYPE_PERCENTAGE == $coupon['discount_type']) {
                 $couponDiscount = ($item['price'] * $coupon['discount_amount']) / 100;
             }
+            $couponDiscount = min($couponDiscount, (float) $item['price']);
             $priceWithoutDiscount = $item['price'];
         }
         $item['price'] -= $couponDiscount;
@@ -8788,7 +10007,11 @@ class BuyCoursesPlugin extends Plugin
             $globalParameters
         );
 
-        $subscriptionEnd = date('Y-m-d H:i:s', strtotime('+'.$duration.' days'));
+        // UTC like the sale date (api_get_utc_datetime): never depends on the PHP/server timezone.
+        $subscriptionEnd = (new DateTimeImmutable('now', new DateTimeZone('UTC')))
+            ->modify('+'.$duration.' days')
+            ->format('Y-m-d H:i:s')
+        ;
 
         $values = array_merge([
             'reference' => $this->generateReference(
@@ -8826,8 +10049,6 @@ class BuyCoursesPlugin extends Plugin
 
     /**
      * Add a new subscription.
-     *
-     * @return bool
      */
     public function addNewSubscription(array $subscription): bool
     {
@@ -9000,7 +10221,15 @@ class BuyCoursesPlugin extends Plugin
         switch ($sale['product_type']) {
             case self::PRODUCT_TYPE_COURSE:
                 $course = api_get_course_info_by_id($sale['product_id']);
-                $saleIsCompleted = CourseManager::subscribeUser($sale['user_id'], $course['code']);
+
+                if (empty($course) || empty($course['real_id'])) {
+                    return false;
+                }
+
+                $saleIsCompleted = CourseManager::subscribeUser(
+                    (int) $sale['user_id'],
+                    (int) $course['real_id']
+                );
 
                 break;
 
@@ -9034,18 +10263,31 @@ class BuyCoursesPlugin extends Plugin
      */
     public function cancelSubscriptionSale(int $saleId): void
     {
+        $sale = $this->getSubscriptionSale($saleId);
+        // Only a pending sale can be cancelled, see cancelSale().
+        if (empty($sale) || self::SALE_STATUS_PENDING !== (int) $sale['status']) {
+            return;
+        }
+
         $this->updateSubscriptionSaleStatus($saleId, self::SALE_STATUS_CANCELED);
     }
 
     /**
      * Get a list of subscription sales by the status.
      *
-     * @param int $status The status to filter
+     * @param int    $status     The status to filter
+     * @param int    $first      Pagination offset
+     * @param int    $pageSize   Pagination page size. 0 means no pagination
+     * @param string $typeResult Optional. 'all' or 'count'
      *
-     * @return array The sale list. Otherwise, return false
+     * @return array|int The sale list, or the total row count when $typeResult is 'count'
      */
-    public function getSubscriptionSaleListByStatus(int $status = self::SALE_STATUS_PENDING)
-    {
+    public function getSubscriptionSaleListByStatus(
+        int $status = self::SALE_STATUS_PENDING,
+        int $first = 0,
+        int $pageSize = 0,
+        string $typeResult = 'all'
+    ) {
         $saleTable = Database::get_main_table(self::TABLE_SUBSCRIPTION_SALE);
         $currencyTable = Database::get_main_table(self::TABLE_CURRENCY);
         $userTable = Database::get_main_table(TABLE_MAIN_USER);
@@ -9055,13 +10297,24 @@ class BuyCoursesPlugin extends Plugin
             INNER JOIN $userTable u ON s.user_id = u.id
         ";
 
+        $conditions = [
+            'where' => ['s.status = ?' => $status],
+            'order' => 'id DESC',
+        ];
+
+        if ($pageSize > 0) {
+            $conditions['limit'] = "$first, $pageSize";
+        }
+
+        if ('count' === $typeResult) {
+            unset($conditions['order']);
+        }
+
         return Database::select(
             ['c.iso_code', 'u.firstname', 'u.lastname', 'u.email', 's.*'],
             "$saleTable s $innerJoins",
-            [
-                'where' => ['s.status = ?' => $status],
-                'order' => 'id DESC',
-            ]
+            $conditions,
+            $typeResult
         );
     }
 
@@ -9167,16 +10420,23 @@ class BuyCoursesPlugin extends Plugin
     /**
      * Get a list of subscription sales by the user.
      *
-     * @param string $term The search term
+     * @param string $term       The search term
+     * @param int    $first      Pagination offset
+     * @param int    $pageSize   Pagination page size. 0 means no pagination
+     * @param string $typeResult Optional. 'all' or 'count'
      *
-     * @return array The sale list. Otherwise, return false
+     * @return array|int The sale list, or the total row count when $typeResult is 'count'
      */
-    public function getSubscriptionSaleListByUser(string $term)
-    {
+    public function getSubscriptionSaleListByUser(
+        string $term,
+        int $first = 0,
+        int $pageSize = 0,
+        string $typeResult = 'all'
+    ) {
         $term = trim($term);
 
         if (empty($term)) {
-            return [];
+            return 'count' === $typeResult ? 0 : [];
         }
 
         $saleTable = Database::get_main_table(self::TABLE_SUBSCRIPTION_SALE);
@@ -9186,69 +10446,55 @@ class BuyCoursesPlugin extends Plugin
             INNER JOIN $currencyTable c ON s.currency_id = c.id
             INNER JOIN $userTable u ON s.user_id = u.id
         ";
+
+        $conditions = [
+            'where' => [
+                'u.username LIKE %?% OR ' => $term,
+                'u.lastname LIKE %?% OR ' => $term,
+                'u.firstname LIKE %?%' => $term,
+            ],
+            'order' => 'id DESC',
+        ];
+
+        if ($pageSize > 0) {
+            $conditions['limit'] = "$first, $pageSize";
+        }
+
+        if ('count' === $typeResult) {
+            unset($conditions['order']);
+        }
 
         return Database::select(
             ['c.iso_code', 'u.firstname', 'u.lastname', 'u.email', 's.*'],
             "$saleTable s $innerJoins",
-            [
-                'where' => [
-                    'u.username LIKE %?% OR ' => $term,
-                    'u.lastname LIKE %?% OR ' => $term,
-                    'u.firstname LIKE %?%' => $term,
-                ],
-                'order' => 'id DESC',
-            ]
-        );
-    }
-
-    /**
-     * Get a list of subscription sales by the user id.
-     *
-     * @param int $id The user id
-     *
-     * @return array The sale list. Otherwise, return false
-     */
-    public function getSubscriptionSaleListByUserId(int $id)
-    {
-        if (empty($id)) {
-            return [];
-        }
-
-        $saleTable = Database::get_main_table(self::TABLE_SUBSCRIPTION_SALE);
-        $currencyTable = Database::get_main_table(self::TABLE_CURRENCY);
-        $userTable = Database::get_main_table(TABLE_MAIN_USER);
-
-        $innerJoins = "
-            INNER JOIN $currencyTable c ON s.currency_id = c.id
-            INNER JOIN $userTable u ON s.user_id = u.id
-        ";
-
-        return Database::select(
-            ['c.iso_code', 'u.firstname', 'u.lastname', 's.*'],
-            "$saleTable s $innerJoins",
-            [
-                'where' => [
-                    'u.id = ? AND s.status = ?' => [$id, self::SALE_STATUS_COMPLETED],
-                ],
-                'order' => 'id DESC',
-            ]
+            $conditions,
+            $typeResult
         );
     }
 
     /**
      * Get a list of subscription sales by date range.
      *
-     * @return array The sale list. Otherwise, return false
+     * @param int    $first      Pagination offset
+     * @param int    $pageSize   Pagination page size. 0 means no pagination
+     * @param string $typeResult Optional. 'all' or 'count'
+     *
+     * @return array|int The sale list, or the total row count when $typeResult is 'count'
      */
-    public function getSubscriptionSaleListByDate(string $dateStart, string $dateEnd)
-    {
+    public function getSubscriptionSaleListByDate(
+        string $dateStart,
+        string $dateEnd,
+        int $first = 0,
+        int $pageSize = 0,
+        string $typeResult = 'all'
+    ) {
         $dateStart = trim($dateStart);
         $dateEnd = trim($dateEnd);
         if (empty($dateStart)) {
-            return [];
+            return 'count' === $typeResult ? 0 : [];
         }
         if (empty($dateEnd)) {
-            return [];
+            return 'count' === $typeResult ? 0 : [];
         }
         $saleTable = Database::get_main_table(self::TABLE_SUBSCRIPTION_SALE);
         $currencyTable = Database::get_main_table(self::TABLE_CURRENCY);
@@ -9258,31 +10504,49 @@ class BuyCoursesPlugin extends Plugin
             INNER JOIN $userTable u ON s.user_id = u.id
         ";
 
+        $conditions = [
+            'where' => [
+                's.date BETWEEN ? AND ' => $dateStart,
+                ' ? ' => $dateEnd,
+            ],
+            'order' => 'id DESC',
+        ];
+
+        if ($pageSize > 0) {
+            $conditions['limit'] = "$first, $pageSize";
+        }
+
+        if ('count' === $typeResult) {
+            unset($conditions['order']);
+        }
+
         return Database::select(
             ['c.iso_code', 'u.firstname', 'u.lastname', 'u.email', 's.*'],
             "$saleTable s $innerJoins",
-            [
-                'where' => [
-                    's.date BETWEEN ? AND ' => $dateStart,
-                    ' ? ' => $dateEnd,
-                ],
-                'order' => 'id DESC',
-            ]
+            $conditions,
+            $typeResult
         );
     }
 
     /**
      * Get a list of subscription sales by the user Email.
      *
-     * @param string $term The search term
+     * @param string $term       The search term
+     * @param int    $first      Pagination offset
+     * @param int    $pageSize   Pagination page size. 0 means no pagination
+     * @param string $typeResult Optional. 'all' or 'count'
      *
-     * @return array The sale list. Otherwise, return false
+     * @return array|int The sale list, or the total row count when $typeResult is 'count'
      */
-    public function getSubscriptionSaleListByEmail(string $term)
-    {
+    public function getSubscriptionSaleListByEmail(
+        string $term,
+        int $first = 0,
+        int $pageSize = 0,
+        string $typeResult = 'all'
+    ) {
         $term = trim($term);
         if (empty($term)) {
-            return [];
+            return 'count' === $typeResult ? 0 : [];
         }
         $saleTable = Database::get_main_table(self::TABLE_SUBSCRIPTION_SALE);
         $currencyTable = Database::get_main_table(self::TABLE_CURRENCY);
@@ -9292,83 +10556,26 @@ class BuyCoursesPlugin extends Plugin
             INNER JOIN $userTable u ON s.user_id = u.id
         ";
 
+        $conditions = [
+            'where' => [
+                'u.email LIKE %?% ' => $term,
+            ],
+            'order' => 'id DESC',
+        ];
+
+        if ($pageSize > 0) {
+            $conditions['limit'] = "$first, $pageSize";
+        }
+
+        if ('count' === $typeResult) {
+            unset($conditions['order']);
+        }
+
         return Database::select(
             ['c.iso_code', 'u.firstname', 'u.lastname', 'u.email', 's.*'],
             "$saleTable s $innerJoins",
-            [
-                'where' => [
-                    'u.email LIKE %?% ' => $term,
-                ],
-                'order' => 'id DESC',
-            ]
-        );
-    }
-
-    /**
-     * Get subscription sale data by ID.
-     *
-     * @param string $date The date
-     *
-     * @return array
-     */
-    public function getSubscriptionsDue(string $date)
-    {
-        return Database::select(
-            'id, user_id, product_id, product_type',
-            Database::get_main_table(self::TABLE_SUBSCRIPTION_SALE),
-            [
-                'where' => ['subscription_end < ? AND status <> ? AND (expired is NULL OR expired <> ?)' => [
-                    $date,
-                    self::SALE_STATUS_COMPLETED,
-                    1,
-                ],
-                ],
-            ],
-            'first'
-        );
-    }
-
-    /**
-     * Get subscription sale data by ID.
-     *
-     * @param int $userId      The user ID
-     * @param int $productId   The product ID
-     * @param int $productType The product type
-     *
-     * @return array
-     */
-    public function checkItemSubscriptionActive(int $userId, int $productId, int $productType)
-    {
-        return Database::select(
-            '*',
-            Database::get_main_table(self::TABLE_SUBSCRIPTION_SALE),
-            [
-                'where' => ['subscription_end >= ? AND userId = ? AND productId = ? AND productType = ? AND status <> ?' => [
-                    api_get_utc_datetime(),
-                    $userId,
-                    $productId,
-                    $productType,
-                    self::SALE_STATUS_COMPLETED,
-                ],
-                ],
-            ],
-            'first'
-        );
-    }
-
-    /**
-     * Get subscription sale data by ID.
-     *
-     * @return array
-     */
-    public function updateSubscriptionSaleExpirationStatus(int $id)
-    {
-        $saleTable = Database::get_main_table(self::TABLE_SUBSCRIPTION_SALE);
-
-        return Database::update(
-            $saleTable,
-            ['expired' => 1],
-            ['id = ?' => $id]
+            $conditions,
+            $typeResult
         );
     }
 
@@ -9526,8 +10733,8 @@ class BuyCoursesPlugin extends Plugin
         unset($queryParams['page']);
 
         $url = $baseUrl.'?'.http_build_query(
-                array_merge($queryParams, $extraQueryParams)
-            );
+            array_merge($queryParams, $extraQueryParams)
+        );
 
         return Display::getPagination($url, $currentPage, $pagesCount, $totalItems);
     }
@@ -9538,6 +10745,7 @@ class BuyCoursesPlugin extends Plugin
     public static function getSalesReportScript(array $sales = [], bool $invoicingEnable = false)
     {
         $cols = "
+    '".preg_replace("/'/", "\\'", get_lang('Select'))."',
     '".preg_replace("/'/", "\\'", get_plugin_lang('OrderReference', 'BuyCoursesPlugin'))."',
     '".preg_replace("/'/", "\\'", get_plugin_lang('OrderStatus', 'BuyCoursesPlugin'))."',
     '".preg_replace("/'/", "\\'", get_plugin_lang('OrderDate', 'BuyCoursesPlugin'))."',
@@ -9550,24 +10758,31 @@ class BuyCoursesPlugin extends Plugin
     '".preg_replace("/'/", "\\'", get_lang('UserName'))."',
     '".preg_replace("/'/", "\\'", get_lang('Email'))."',";
         $model = "
-        {name:'reference', index:'reference', height:'auto', width:70, sorttype:'string', align:'center'},
-        {name:'status', index:'status', height:'auto', width:70, sorttype:'string', align:'center'},
-        {name:'date', index:'date', height:'auto', width:70, sorttype:'date', align:'center'},
-        {name:'payment_type', index:'payment_type', height:'auto', width:70, sorttype:'string', align:'center'},
-        {name:'total_price', index:'total_price', height:'auto', width:70, sorttype:'string', align:'center'},
-        {name:'coupon_discount', index:'coupon_discount', height:'auto', width:40, sorttype:'string', align: 'center'},
-        {name:'coupon', index:'coupon', height:'auto', width:60, sorttype:'string', align:'center'},
-        {name:'product_type', index:'product_type', height:'auto', width:40, sorttype:'string'},
-        {name:'product_name', index:'product_name', height:'auto', /*width:60,*/ sorttype:'string'},
-        {name:'complete_user_name', index:'complete_user_name', height:'auto', width:70, sorttype:'string'},
-        {name:'email', index:'email', height:'auto', /*width:60,*/ sorttype:'string'}, ";
+        {name:'message_sale_id', index:'message_sale_id', width:60, sortable:false, align:'center', formatter: function(value) {
+            var id = Number(value);
+            if (!Number.isSafeInteger(id) || id <= 0) {
+                return '';
+            }
+            return '<input type=\"checkbox\" class=\"buycourses-sale-choice\" name=\"sale_choice\" value=\"' + id + '\" aria-label=\"' + ".json_encode(htmlspecialchars(get_lang('Select'), \ENT_QUOTES, 'UTF-8'), \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JSON_HEX_QUOT)." + '\">';
+        }},
+        {name:'reference', index:'reference', width:155, sorttype:'string'},
+        {name:'status', index:'status', width:135, sorttype:'string'},
+        {name:'date', index:'date', width:145, sorttype:'date'},
+        {name:'payment_type', index:'payment_type', width:145, sorttype:'string'},
+        {name:'total_price', index:'total_price', width:120, sorttype:'string'},
+        {name:'coupon_discount', index:'coupon_discount', width:100, sorttype:'string'},
+        {name:'coupon', index:'coupon', width:95, sorttype:'string'},
+        {name:'product_type', index:'product_type', width:105, sorttype:'string'},
+        {name:'product_name', index:'product_name', width:220, sorttype:'string'},
+        {name:'complete_user_name', index:'complete_user_name', width:170, sorttype:'string'},
+        {name:'email', index:'email', width:225, sorttype:'string'}, ";
         if ($invoicingEnable) {
-            $model .= "{name:'invoice', index:'invoice', height:'auto', width:70, sorttype:'string'},";
+            $model .= "{name:'invoice', index:'invoice', width:110, sorttype:'string', formatter: function(value) { return value || ''; }},";
             $cols .= "'".get_plugin_lang('Invoice', 'BuyCoursesPlugin')."',";
         }
         $cols .= "'".get_lang('Options')."',";
         $model .= "
-        {name:'options', index:'options', height:'auto', width:60, sortable:false},";
+        {name:'options', index:'options', width:125, sortable:false, formatter: function(value) { return value || ''; }},";
         $data = '';
         foreach ($sales as $item) {
             $option = '';
@@ -9578,7 +10793,7 @@ class BuyCoursesPlugin extends Plugin
                 if ($invoicingEnable) {
                     $item['invoice'] = "<a href='".api_get_path(WEB_PLUGIN_PATH).'buycourses/src/invoice.php?invoice='.$item['id'].'&is_service=0'
                         ."' title='".get_plugin_lang('InvoiceView', 'BuyCoursesPlugin')."'>".
-                        Display::return_icon('default.png', get_plugin_lang('InvoiceView', 'BuyCoursesPlugin'), '', ICON_SIZE_MEDIUM).
+                        Display::return_icon('default.png', get_plugin_lang('InvoiceView', 'BuyCoursesPlugin'), [], ICON_SIZE_MEDIUM).
                         '<br/>'.$item['num_invoice'].
                         '</a>';
                 }
@@ -9591,31 +10806,35 @@ class BuyCoursesPlugin extends Plugin
                 $item['status'] = get_plugin_lang('SaleStatusPending', 'BuyCoursesPlugin');
                 $option = "<div class='btn-group btn-group-xs' role='group'>".
                     "<a title='".get_plugin_lang('SubscribeUser', 'BuyCoursesPlugin')."'".
-                    " href='".api_get_self().'?order='.$item['id']."&action=confirm'".
+                    " href='".api_get_self().'?order='.$item['id'].'&action=confirm&buycourses_admin_sec_token='.Security::get_existing_token('buycourses_admin')."'".
                     " class='btn btn-default'>".
-                    Display::return_icon('user_subscribe_session.png', get_plugin_lang('SubscribeUser', 'BuyCoursesPlugin'), '', ICON_SIZE_SMALL)
+                    Display::return_icon('user_subscribe_session.png', get_plugin_lang('SubscribeUser', 'BuyCoursesPlugin'), [], ICON_SIZE_SMALL)
                     .'</a>'.
                     "<a title='".get_plugin_lang('DeleteOrder', 'BuyCoursesPlugin')."'".
-                    " href='".api_get_self().'?order='.$item['id']."&action=cancel'".
+                    " href='".api_get_self().'?order='.$item['id'].'&action=cancel&buycourses_admin_sec_token='.Security::get_existing_token('buycourses_admin')."'".
                     " class='btn btn-default'>".
-                    Display::return_icon('delete.png', get_plugin_lang('DeleteOrder', 'BuyCoursesPlugin'), '', ICON_SIZE_SMALL)
+                    Display::return_icon('delete.png', get_plugin_lang('DeleteOrder', 'BuyCoursesPlugin'), [], ICON_SIZE_SMALL)
                     .'</a>'.
                     '</div>';
             } elseif (self::SALE_STATUS_COMPLETED == $item['status']) {
                 $item['status'] = get_plugin_lang('SaleStatusCompleted', 'BuyCoursesPlugin');
             }
+            $item['message_sale_id'] = (int) $item['id'];
             $item['options'] = $option;
             $item['date'] = api_get_local_time($item['date']);
-            $data .= json_encode($item).',';
+            $data .= json_encode($item, \JSON_HEX_TAG | \JSON_HEX_AMP | \JSON_HEX_APOS | \JSON_HEX_QUOT).',';
         }
 
         return "
 <script>
-    $(window).load( function () {
+    $(function () {
         $('#table_report').jqGrid({
-            height: '100%',
+            height: 'auto',
             autowidth: true,
-            LoadOnce: true,
+            shrinkToFit: false,
+            guiStyle: 'bootstrap4',
+            autoencode: true,
+            loadonce: true,
             rowNum:10,
             rowList: [10, 25, 50, 100],
             pager: 'tblGridPager',
@@ -9627,12 +10846,20 @@ class BuyCoursesPlugin extends Plugin
             caption: '".get_plugin_lang('SalesReport', 'BuyCoursesPlugin')."'
         });
         var mydata = [ $data ];
-        for(var i=0;i<=mydata.length;i++){
-            $('#table_report').jqGrid('addRowData',i+1,mydata[i]);
-            if(i==mydata.length){
-                $('#table_report').trigger('reloadGrid',[{page:1}])
+        for (var i = 0; i < mydata.length; i++) {
+            $('#table_report').jqGrid('addRowData', i + 1, mydata[i]);
+        }
+        $('#table_report').trigger('reloadGrid', [{page: 1}]);
+
+        function resizeSalesGrid() {
+            var width = $('#gh2626-sales-grid').innerWidth();
+            if (width > 0) {
+                $('#table_report').jqGrid('setGridWidth', width, false);
             }
         }
+
+        resizeSalesGrid();
+        $(window).on('resize.gh2626SalesGrid', resizeSalesGrid);
     });
 </script>";
     }
@@ -9684,7 +10911,7 @@ class BuyCoursesPlugin extends Plugin
             )
             ->setFirstResult($first)
             ->setMaxResults($maxResults)
-            ;
+        ;
     }
 
     /**
@@ -9828,65 +11055,47 @@ class BuyCoursesPlugin extends Plugin
         $itemTable = Database::get_main_table(self::TABLE_ITEM);
         $sessionTable = Database::get_main_table(TABLE_MAIN_SESSION);
 
-        $where = [];
-        $where[] = 'i.product_type = '.self::PRODUCT_TYPE_SESSION;
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $qb->from($sessionTable, 's')
+            ->innerJoin('s', $itemTable, 'i', 's.id = i.product_id')
+            ->where('i.product_type = :productType')
+            ->setParameter('productType', self::PRODUCT_TYPE_SESSION)
+        ;
 
         if (!empty($name)) {
-            $safeName = Database::escape_string($name);
-            $where[] = "s.title LIKE '%$safeName%'";
+            $qb->andWhere('s.title LIKE :name')->setParameter('name', '%'.$name.'%');
         }
 
         if ($min > 0) {
-            $where[] = 'i.price >= '.(int) $min;
+            $qb->andWhere('i.price >= :min')->setParameter('min', (int) $min);
         }
 
         if ($max > 0) {
-            $where[] = 'i.price <= '.(int) $max;
+            $qb->andWhere('i.price <= :max')->setParameter('max', (int) $max);
         }
 
         if ($sessionCategory > 0) {
-            $where[] = 's.session_category_id = '.(int) $sessionCategory;
-        }
-
-        $whereSql = '';
-        if (!empty($where)) {
-            $whereSql = ' WHERE '.implode(' AND ', $where);
+            $qb->andWhere('s.session_category_id = :category')->setParameter('category', (int) $sessionCategory);
         }
 
         if ('count' === $typeResult) {
-            $countSql = "
-            SELECT COUNT(DISTINCT s.id) AS count
-            FROM $sessionTable s
-            INNER JOIN $itemTable i
-                ON s.id = i.product_id
-            $whereSql
-        ";
-
-            $countResult = Database::query($countSql);
-            $countRow = $countResult ? Database::fetch_array($countResult) : [];
+            $countRow = $qb->select('COUNT(DISTINCT s.id) AS count')->executeQuery()->fetchAssociative();
 
             return (int) ($countRow['count'] ?? 0);
         }
 
-        $listSql = "
-        SELECT DISTINCT s.id
-        FROM $sessionTable s
-        INNER JOIN $itemTable i
-            ON s.id = i.product_id
-        $whereSql
-        ORDER BY s.title ASC
-        LIMIT ".(int) $start.', '.(int) $end;
-
-        $result = Database::query($listSql);
-
-        if (!$result) {
-            return [];
-        }
+        $rows = $qb->select('DISTINCT s.id')
+            ->orderBy('s.title', 'ASC')
+            ->setFirstResult((int) $start)
+            ->setMaxResults((int) $end)
+            ->executeQuery()
+            ->fetchAllAssociative()
+        ;
 
         $entityManager = Database::getManager();
         $sessions = [];
 
-        while ($row = Database::fetch_array($result)) {
+        foreach ($rows as $row) {
             $sessionId = isset($row['id']) ? (int) $row['id'] : 0;
 
             if ($sessionId <= 0) {
@@ -10156,9 +11365,12 @@ class BuyCoursesPlugin extends Plugin
     {
         $couponItemTable = Database::get_main_table(self::TABLE_COUPON_ITEM);
 
+        // Deleted courses keep their row: leave them out like a course that no longer exists.
+        $deletedCourseCondition = '';
         if (self::PRODUCT_TYPE_COURSE == $productType) {
             $itemTable = Database::get_main_table(TABLE_MAIN_COURSE);
             $select = ['ci.product_id as id', 'it.title'];
+            $deletedCourseCondition = ' and it.deleted_at IS NULL';
         } elseif (self::PRODUCT_TYPE_SESSION == $productType) {
             $itemTable = Database::get_main_table(TABLE_MAIN_SESSION);
             $select = ['ci.product_id as id', 'it.title'];
@@ -10167,7 +11379,7 @@ class BuyCoursesPlugin extends Plugin
         $couponFrom = "
             $couponItemTable ci
             INNER JOIN $itemTable it
-                on it.id = ci.product_id and ci.product_type = $productType
+                on it.id = ci.product_id and ci.product_type = $productType$deletedCourseCondition
         ";
 
         return Database::select(
@@ -10221,7 +11433,7 @@ class BuyCoursesPlugin extends Plugin
     {
         $couponTable = Database::get_main_table(self::TABLE_COUPON);
 
-        if (null != $status) {
+        if (null !== $status) {
             return Database::select(
                 ['*'],
                 $couponTable,
@@ -10252,7 +11464,7 @@ class BuyCoursesPlugin extends Plugin
      *
      * @return array The coupon data
      */
-    private function getDataCoupon(int $couponId, ?int $productType = null, ?int $productId = null): array
+    private function getDataCoupon(int $couponId, ?int $productType = null, ?int $productId = null, bool $checkUsageLimit = false): array
     {
         $couponTable = Database::get_main_table(self::TABLE_COUPON);
 
@@ -10278,6 +11490,10 @@ class BuyCoursesPlugin extends Plugin
                 on ci.coupon_id = c.id
         ";
 
+        if ($checkUsageLimit) {
+            $couponFrom .= ' AND (c.times_applied = 0 OR CAST(c.delivered AS UNSIGNED) < c.times_applied)';
+        }
+
         return Database::select(
             ['c.*'],
             $couponFrom,
@@ -10286,6 +11502,7 @@ class BuyCoursesPlugin extends Plugin
                     'c.id = ? AND ' => $couponId,
                     'c.valid_start <= ? AND ' => $dtmNow,
                     'c.valid_end >= ? AND ' => $dtmNow,
+                    'c.active = ? AND ' => 1,
                     'ci.product_type = ? AND ' => $productType,
                     'ci.product_id = ?' => $productId,
                 ],
@@ -10328,6 +11545,8 @@ class BuyCoursesPlugin extends Plugin
                 on ci.coupon_id = c.id
         ";
 
+        $couponFrom .= ' AND (c.times_applied = 0 OR CAST(c.delivered AS UNSIGNED) < c.times_applied)';
+
         return Database::select(
             ['c.*'],
             $couponFrom,
@@ -10336,6 +11555,7 @@ class BuyCoursesPlugin extends Plugin
                     'c.code = ? AND ' => $couponCode,
                     'c.valid_start <= ? AND ' => $dtmNow,
                     'c.valid_end >= ? AND ' => $dtmNow,
+                    'c.active = ? AND ' => 1,
                     'ci.product_type = ? AND ' => $productType,
                     'ci.product_id = ?' => $productId,
                 ],
@@ -10352,7 +11572,7 @@ class BuyCoursesPlugin extends Plugin
      *
      * @return array The coupon data
      */
-    private function getDataCouponService(int $couponId, int $serviceId): array
+    private function getDataCouponService(int $couponId, int $serviceId, bool $checkUsageLimit = false): array
     {
         $couponTable = Database::get_main_table(self::TABLE_COUPON);
         $couponServiceTable = Database::get_main_table(self::TABLE_COUPON_SERVICE);
@@ -10364,6 +11584,10 @@ class BuyCoursesPlugin extends Plugin
                 on cs.coupon_id = c.id
         ";
 
+        if ($checkUsageLimit) {
+            $couponFrom .= ' AND (c.times_applied = 0 OR CAST(c.delivered AS UNSIGNED) < c.times_applied)';
+        }
+
         return Database::select(
             ['c.*'],
             $couponFrom,
@@ -10372,6 +11596,7 @@ class BuyCoursesPlugin extends Plugin
                     'c.id = ? AND ' => $couponId,
                     'c.valid_start <= ? AND ' => $dtmNow,
                     'c.valid_end >= ? AND ' => $dtmNow,
+                    'c.active = ? AND ' => 1,
                     'cs.service_id = ?' => $serviceId,
                 ],
             ],
@@ -10399,6 +11624,8 @@ class BuyCoursesPlugin extends Plugin
                 on cs.coupon_id = c.id
         ";
 
+        $couponFrom .= ' AND (c.times_applied = 0 OR CAST(c.delivered AS UNSIGNED) < c.times_applied)';
+
         return Database::select(
             ['c.*'],
             $couponFrom,
@@ -10407,6 +11634,7 @@ class BuyCoursesPlugin extends Plugin
                     'c.code = ? AND ' => $couponCode,
                     'c.valid_start <= ? AND ' => $dtmNow,
                     'c.valid_end >= ? AND ' => $dtmNow,
+                    'c.active = ? AND ' => 1,
                     'cs.service_id = ?' => $serviceId,
                 ],
             ],
@@ -10627,13 +11855,13 @@ class BuyCoursesPlugin extends Plugin
         ];
 
         return Database::update(
-                self::TABLE_SUBSCRIPTION,
-                $values,
-                [
-                    'product_type = ? AND ' => $productType,
-                    'product_id = ?' => $productId,
-                ]
-            ) > 0;
+            self::TABLE_SUBSCRIPTION,
+            $values,
+            [
+                'product_type = ? AND ' => $productType,
+                'product_id = ?' => $productId,
+            ]
+        ) > 0;
     }
 
     /**
@@ -10776,6 +12004,23 @@ class BuyCoursesPlugin extends Plugin
         return 'NO';
     }
 
+    private function hasExtraFieldValueRow(string $table, int $extraFieldId, int $userId): bool
+    {
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $id = $qb->select('id')
+            ->from($table)
+            ->where('field_id = :fieldId')
+            ->andWhere('item_id = :userId')
+            ->setMaxResults(1)
+            ->setParameter('fieldId', $extraFieldId)
+            ->setParameter('userId', $userId)
+            ->executeQuery()
+            ->fetchOne()
+        ;
+
+        return false !== $id;
+    }
+
     /**
      * Return the value column used by extra_field_values in the current schema.
      */
@@ -10788,6 +12033,7 @@ class BuyCoursesPlugin extends Plugin
         }
 
         $table = Database::get_main_table(TABLE_EXTRA_FIELD_VALUES);
+        // TODO(db-neutral): SHOW COLUMNS (schema introspection)
         $result = Database::query("SHOW COLUMNS FROM $table");
 
         while ($row = Database::fetch_array($result, 'ASSOC')) {
@@ -10825,6 +12071,7 @@ class BuyCoursesPlugin extends Plugin
 
         $columns = [];
         $table = Database::get_main_table(TABLE_EXTRA_FIELD_VALUES);
+        // TODO(db-neutral): SHOW COLUMNS (schema introspection)
         $result = Database::query("SHOW COLUMNS FROM $table");
 
         while ($row = Database::fetch_array($result, 'ASSOC')) {
@@ -10839,39 +12086,6 @@ class BuyCoursesPlugin extends Plugin
     }
 
     /**
-     * Return all benefit relations configured for a service.
-     */
-    public function getServiceBenefitRelations(int $serviceId): array
-    {
-        $serviceId = (int) $serviceId;
-
-        $relationTable = Database::get_main_table(self::TABLE_SERVICE_REL_EXTRA_FIELD);
-        $extraFieldTable = Database::get_main_table(TABLE_EXTRA_FIELD);
-
-        $sql = "SELECT
-                rel.service_id,
-                rel.extra_field_id,
-                rel.granted_value,
-                ef.variable,
-                ef.display_text,
-                ef.description
-            FROM $relationTable rel
-            INNER JOIN $extraFieldTable ef
-                ON ef.id = rel.extra_field_id
-            WHERE rel.service_id = $serviceId
-            ORDER BY rel.extra_field_id ASC";
-
-        $result = Database::query($sql);
-        $items = [];
-
-        while ($row = Database::fetch_array($result, 'ASSOC')) {
-            $items[] = $row;
-        }
-
-        return $items;
-    }
-
-    /**
      * Save a JSON payload in a user extra field value.
      */
     public function saveUserExtraFieldJsonValue(int $userId, int $extraFieldId, array $payload): void
@@ -10881,16 +12095,9 @@ class BuyCoursesPlugin extends Plugin
 
         $table = Database::get_main_table(TABLE_EXTRA_FIELD_VALUES);
         $valueColumn = $this->getExtraFieldValueColumn();
-        $jsonValue = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        $jsonValue = json_encode($payload, \JSON_UNESCAPED_UNICODE | \JSON_UNESCAPED_SLASHES);
 
-        $checkSql = "SELECT id
-                 FROM $table
-                 WHERE field_id = $extraFieldId
-                   AND item_id = $userId
-                 LIMIT 1";
-        $checkResult = Database::query($checkSql);
-
-        if ($checkResult && Database::num_rows($checkResult) > 0) {
+        if ($this->hasExtraFieldValueRow($table, $extraFieldId, $userId)) {
             $updateData = [
                 $valueColumn => $jsonValue,
             ];
@@ -10969,95 +12176,33 @@ class BuyCoursesPlugin extends Plugin
     }
 
     /**
-     * Activate the benefits granted by a completed service sale.
-     */
-    public function activateServiceBenefitsForSale(int $serviceSaleId): void
-    {
-        $serviceSaleId = (int) $serviceSaleId;
-        $sale = $this->getServiceSale($serviceSaleId);
-
-        if (empty($sale)) {
-            error_log('BuyCourses activateServiceBenefitsForSale: sale not found for ID '.$serviceSaleId);
-            return;
-        }
-
-        $serviceId = (int) ($sale['service_id'] ?? 0);
-        $buyerId = (int) ($sale['buyer']['id'] ?? 0);
-
-        if ($serviceId <= 0 || $buyerId <= 0) {
-            error_log('BuyCourses activateServiceBenefitsForSale: invalid sale data for ID '.$serviceSaleId);
-            return;
-        }
-
-        $service = $this->getService($serviceId);
-
-        if (empty($service)) {
-            error_log('BuyCourses activateServiceBenefitsForSale: service not found for service ID '.$serviceId);
-            return;
-        }
-
-        $durationDays = max(0, (int) ($service['duration_days'] ?? 0));
-
-        $baseDate = !empty($sale['buy_date'])
-            ? new DateTimeImmutable((string) $sale['buy_date'])
-            : new DateTimeImmutable('now');
-
-        $expiry = $durationDays > 0
-            ? $baseDate->modify('+'.$durationDays.' days')->format('Y-m-d H:i:s')
-            : '9999-12-31 23:59:59';
-
-        $relations = $this->getServiceBenefitRelations($serviceId);
-        error_log('BuyCourses benefit relations for service '.$serviceId.': '.json_encode($relations));
-
-        foreach ($relations as $relation) {
-            $payload = $this->buildBenefitPayloadFromRelation($relation, $expiry);
-
-            if (null === $payload) {
-                continue;
-            }
-
-            error_log(
-                'BuyCourses writing benefit for user '.$buyerId.
-                ', field '.$relation['extra_field_id'].
-                ', variable '.$relation['variable'].
-                ', payload '.json_encode($payload)
-            );
-
-            $this->saveUserExtraFieldJsonValue(
-                $buyerId,
-                (int) $relation['extra_field_id'],
-                $payload
-            );
-        }
-    }
-
-    /**
      * Return a decoded payload by extra field variable.
      */
     public function getUserBenefitPayloadByVariable(int $userId, string $variable): ?array
     {
         $userId = (int) $userId;
-        $variable = Database::escape_string($variable);
 
         $extraFieldTable = Database::get_main_table(TABLE_EXTRA_FIELD);
         $valueTable = Database::get_main_table(TABLE_EXTRA_FIELD_VALUES);
         $valueColumn = $this->getExtraFieldValueColumn();
 
-        $sql = "SELECT efv.$valueColumn AS benefit_value
-            FROM $extraFieldTable ef
-            INNER JOIN $valueTable efv
-                ON efv.field_id = ef.id
-            WHERE ef.variable = '$variable'
-              AND efv.item_id = $userId
-            LIMIT 1";
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $row = $qb->select('efv.'.$valueColumn.' AS benefit_value')
+            ->from($extraFieldTable, 'ef')
+            ->innerJoin('ef', $valueTable, 'efv', 'efv.field_id = ef.id')
+            ->where('ef.variable = :variable')
+            ->andWhere('efv.item_id = :userId')
+            ->setMaxResults(1)
+            ->setParameter('variable', $variable)
+            ->setParameter('userId', $userId)
+            ->executeQuery()
+            ->fetchAssociative()
+        ;
 
-        $result = Database::query($sql);
-
-        if (!$result || 0 === Database::num_rows($result)) {
+        if (false === $row) {
             return null;
         }
 
-        $row = Database::fetch_array($result, 'ASSOC');
         $decoded = json_decode((string) ($row['benefit_value'] ?? ''), true);
 
         return is_array($decoded) ? $decoded : null;
@@ -11136,14 +12281,18 @@ class BuyCoursesPlugin extends Plugin
 
         $table = Database::get_main_table(TABLE_MAIN_COURSE_USER);
 
-        $sql = "SELECT COUNT(DISTINCT c_id) AS total
-            FROM $table
-            WHERE user_id = $userId
-              AND status = ".COURSEMANAGER."
-              AND (relation_type IS NULL OR relation_type <> ".COURSE_RELATION_TYPE_RRHH.")";
-
-        $result = Database::query($sql);
-        $row = Database::fetch_array($result, 'ASSOC');
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $row = $qb->select('COUNT(DISTINCT c_id) AS total')
+            ->from($table)
+            ->where('user_id = :userId')
+            ->andWhere('status = :status')
+            ->andWhere('(relation_type IS NULL OR relation_type <> :hrm)')
+            ->setParameter('userId', $userId)
+            ->setParameter('status', COURSEMANAGER)
+            ->setParameter('hrm', COURSE_RELATION_TYPE_HRM)
+            ->executeQuery()
+            ->fetchAssociative()
+        ;
 
         return (int) ($row['total'] ?? 0);
     }
@@ -11165,19 +12314,20 @@ class BuyCoursesPlugin extends Plugin
         $courseUserTable = Database::get_main_table(TABLE_MAIN_COURSE_USER);
         $subscriptionCourseTable = Database::get_main_table(self::TABLE_SUBSCRIPTION_COURSE);
 
-        $sql = "SELECT COUNT(DISTINCT cru.c_id) AS total
-            FROM $courseUserTable cru
-            LEFT JOIN $subscriptionCourseTable sc
-                ON sc.course_id = cru.c_id
-                AND sc.status <> 'deleted'
-                AND sc.deleted_at IS NULL
-            WHERE cru.user_id = $userId
-              AND cru.status = ".COURSEMANAGER."
-              AND (cru.relation_type IS NULL OR cru.relation_type <> ".COURSE_RELATION_TYPE_RRHH.")
-              AND sc.id IS NULL";
-
-        $result = Database::query($sql);
-        $row = Database::fetch_array($result, 'ASSOC');
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $row = $qb->select('COUNT(DISTINCT cru.c_id) AS total')
+            ->from($courseUserTable, 'cru')
+            ->leftJoin('cru', $subscriptionCourseTable, 'sc', "sc.course_id = cru.c_id AND sc.status <> 'deleted' AND sc.deleted_at IS NULL")
+            ->where('cru.user_id = :userId')
+            ->andWhere('cru.status = :status')
+            ->andWhere('(cru.relation_type IS NULL OR cru.relation_type <> :hrm)')
+            ->andWhere('sc.id IS NULL')
+            ->setParameter('userId', $userId)
+            ->setParameter('status', COURSEMANAGER)
+            ->setParameter('hrm', COURSE_RELATION_TYPE_HRM)
+            ->executeQuery()
+            ->fetchAssociative()
+        ;
 
         return (int) ($row['total'] ?? 0);
     }
@@ -11202,33 +12352,37 @@ class BuyCoursesPlugin extends Plugin
         }
 
         $courseIds = array_slice($courseIds, 0, 100);
-        $courseIdsSql = implode(',', $courseIds);
         $subscriptionCourseTable = Database::get_main_table(self::TABLE_SUBSCRIPTION_COURSE);
         $servicesTable = Database::get_main_table(self::TABLE_SERVICES);
         $courseTable = Database::get_main_table(TABLE_MAIN_COURSE);
         $courseUserTable = Database::get_main_table(TABLE_MAIN_COURSE_USER);
 
-        $sql = "SELECT sc.course_id, s.name AS service_name
-            FROM $subscriptionCourseTable sc
-            INNER JOIN $servicesTable s ON s.id = sc.service_id
-            INNER JOIN $courseTable c ON c.id = sc.course_id
-            INNER JOIN $courseUserTable cru
-                ON cru.c_id = sc.course_id
-                AND cru.user_id = $userId
-                AND cru.status = ".COURSEMANAGER."
-                AND (cru.relation_type IS NULL OR cru.relation_type <> ".COURSE_RELATION_TYPE_RRHH.")
-            WHERE sc.course_id IN ($courseIdsSql)
-              AND sc.status <> 'deleted'
-              AND sc.deleted_at IS NULL
-            ORDER BY sc.course_id ASC";
-
-        $result = Database::query($sql);
-        if (false === $result) {
-            return [];
-        }
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $rows = $qb->select('sc.course_id', 's.name AS service_name')
+            ->from($subscriptionCourseTable, 'sc')
+            ->innerJoin('sc', $servicesTable, 's', 's.id = sc.service_id')
+            ->innerJoin('sc', $courseTable, 'c', 'c.id = sc.course_id')
+            ->innerJoin(
+                'sc',
+                $courseUserTable,
+                'cru',
+                'cru.c_id = sc.course_id AND cru.user_id = :userId AND cru.status = :status'
+                .' AND (cru.relation_type IS NULL OR cru.relation_type <> :hrm)'
+            )
+            ->where('sc.course_id IN (:courseIds)')
+            ->andWhere("sc.status <> 'deleted'")
+            ->andWhere('sc.deleted_at IS NULL')
+            ->orderBy('sc.course_id', 'ASC')
+            ->setParameter('userId', $userId)
+            ->setParameter('status', COURSEMANAGER)
+            ->setParameter('hrm', COURSE_RELATION_TYPE_HRM)
+            ->setParameter('courseIds', $courseIds, ArrayParameterType::INTEGER)
+            ->executeQuery()
+            ->fetchAllAssociative()
+        ;
 
         $labels = [];
-        while ($row = Database::fetch_array($result, 'ASSOC')) {
+        foreach ($rows as $row) {
             $courseId = (int) ($row['course_id'] ?? 0);
             $serviceName = trim((string) ($row['service_name'] ?? ''));
 
@@ -11269,19 +12423,6 @@ class BuyCoursesPlugin extends Plugin
         }
 
         return max(0, $globalLimit);
-    }
-
-    /**
-     * Return whether the user can create one more course.
-     */
-    public function canUserCreateMoreCourses(int $userId): bool
-    {
-        $limit = $this->getEffectiveMaxCoursesLimitForUser($userId);
-        if ($limit <= 0) {
-            return true;
-        }
-
-        return $this->countManagedCoursesByUser($userId) < $limit;
     }
 
     /**
@@ -11348,15 +12489,6 @@ class BuyCoursesPlugin extends Plugin
     }
 
     /**
-     * Return a clear user-facing message for course creation limit.
-     */
-    public function getCourseCreationLimitMessage(int $userId): string
-    {
-        return (string) ($this->getCourseCreationCapabilityStatus($userId)['message'] ?? '');
-    }
-
-
-    /**
      * Build course creation options exposed to the modern course creation page.
      */
     public function getCourseCreationOptionsForUser(int $userId): array
@@ -11369,6 +12501,7 @@ class BuyCoursesPlugin extends Plugin
         foreach ($serviceOptions as $serviceOption) {
             if (!empty($serviceOption['available'])) {
                 $hasAvailableService = true;
+
                 break;
             }
         }
@@ -11391,7 +12524,11 @@ class BuyCoursesPlugin extends Plugin
         $globalMaxCourses = max(0, (int) api_get_setting('platform.max_courses_per_user'));
         $hostingLimit = max(0, (int) api_get_setting('platform.hosting_limit_users_per_course'));
         $documentQuotaMb = max(0, (int) api_get_setting('document.default_document_quotum'));
-        $available = $globalMaxCourses <= 0 || $currentCount < $globalMaxCourses;
+        $activeServiceLimit = $this->getActiveMaxCoursesLimit($userId);
+        $effectiveMaxCourses = null !== $activeServiceLimit && $activeServiceLimit > 0
+            ? $activeServiceLimit
+            : $globalMaxCourses;
+        $available = $effectiveMaxCourses <= 0 || $currentCount < $effectiveMaxCourses;
 
         return [
             'type' => 'standard',
@@ -11401,7 +12538,7 @@ class BuyCoursesPlugin extends Plugin
             'available' => $available,
             'disabledReason' => $available ? null : 'platform_limit_reached',
             'currentCourses' => $currentCount,
-            'maxCourses' => $globalMaxCourses,
+            'maxCourses' => $effectiveMaxCourses,
             'hostingLimit' => $hostingLimit,
             'documentQuotaMb' => $documentQuotaMb,
             'buyUrl' => null,
@@ -11541,19 +12678,25 @@ class BuyCoursesPlugin extends Plugin
         $serviceRelTable = Database::get_main_table(self::TABLE_SERVICE_REL_EXTRA_FIELD);
         $greaterThan = max(0, $greaterThan);
 
-        $sql = "SELECT 1
-            FROM $servicesTable s
-            INNER JOIN $serviceRelTable rel ON rel.service_id = s.id
-            WHERE s.display_on_course_creation_page = 1
-              AND s.applies_to = ".self::SERVICE_TYPE_USER."
-              AND s.visibility = 1
-              AND s.active = 1
-              AND rel.extra_field_id = $extraFieldId
-              AND rel.granted_value > $greaterThan
-            LIMIT 1";
-        $result = Database::query($sql);
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $found = $qb->select('1')
+            ->from($servicesTable, 's')
+            ->innerJoin('s', $serviceRelTable, 'rel', 'rel.service_id = s.id')
+            ->where('s.display_on_course_creation_page = 1')
+            ->andWhere('s.applies_to = :appliesTo')
+            ->andWhere('s.visibility = 1')
+            ->andWhere('s.active = 1')
+            ->andWhere('rel.extra_field_id = :extraFieldId')
+            ->andWhere('rel.granted_value > :greaterThan')
+            ->setMaxResults(1)
+            ->setParameter('appliesTo', self::SERVICE_TYPE_USER)
+            ->setParameter('extraFieldId', $extraFieldId)
+            ->setParameter('greaterThan', $greaterThan)
+            ->executeQuery()
+            ->fetchOne()
+        ;
 
-        return false !== $result && Database::num_rows($result) > 0;
+        return false !== $found;
     }
 
     /**
@@ -11569,20 +12712,21 @@ class BuyCoursesPlugin extends Plugin
         }
 
         $servicesTable = Database::get_main_table(self::TABLE_SERVICES);
-        $sql = "SELECT ai_course_features_json
-            FROM $servicesTable
-            WHERE display_on_course_creation_page = 1
-              AND applies_to = ".self::SERVICE_TYPE_USER."
-              AND visibility = 1
-              AND active = 1
-            ORDER BY id ASC";
-        $result = Database::query($sql);
-        if (false === $result) {
-            return false;
-        }
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $rows = $qb->select('ai_course_features_json')
+            ->from($servicesTable)
+            ->where('display_on_course_creation_page = 1')
+            ->andWhere('applies_to = :appliesTo')
+            ->andWhere('visibility = 1')
+            ->andWhere('active = 1')
+            ->orderBy('id', 'ASC')
+            ->setParameter('appliesTo', self::SERVICE_TYPE_USER)
+            ->executeQuery()
+            ->fetchAllAssociative()
+        ;
 
         $feature = $features[0];
-        while ($row = Database::fetch_array($result, 'ASSOC')) {
+        foreach ($rows as $row) {
             $serviceFeatures = $this->normalizeAiCourseFeatures($row['ai_course_features_json'] ?? []);
             if (in_array($feature, $serviceFeatures, true)) {
                 return true;
@@ -11680,38 +12824,35 @@ class BuyCoursesPlugin extends Plugin
 
         $salesTable = Database::get_main_table(self::TABLE_SERVICES_SALE);
         $servicesTable = Database::get_main_table(self::TABLE_SERVICES);
-        $now = Database::escape_string(api_get_utc_datetime());
+        $now = api_get_utc_datetime();
 
-        $sql = "SELECT
-                ss.*,
-                s.name AS service_name,
-                s.display_on_course_creation_page,
-                s.applies_to,
-                s.visibility,
-                s.renewable
-            FROM $salesTable ss
-            INNER JOIN $servicesTable s ON s.id = ss.service_id
-            WHERE
-                ss.id = $serviceSaleId
-                AND ss.buyer_id = $userId
-                AND ss.status = ".self::SERVICE_STATUS_COMPLETED."
-                AND ss.date_end >= '$now'
-                AND s.display_on_course_creation_page = 1
-                AND s.applies_to = ".self::SERVICE_TYPE_USER."
-                AND s.visibility = 1
-            LIMIT 1";
-
-        $result = Database::query($sql);
-        if (false === $result || 0 === Database::num_rows($result)) {
-            return [
-                'valid' => false,
-                'message' => $this->get_lang('SelectedServiceUnavailableForCourseCreation'),
-                'reason' => 'service_sale_unavailable',
-                'sale' => null,
-            ];
-        }
-
-        $sale = Database::fetch_array($result, 'ASSOC');
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $sale = $qb->select(
+            'ss.*',
+            's.name AS service_name',
+            's.display_on_course_creation_page',
+            's.applies_to',
+            's.visibility',
+            's.renewable'
+        )
+            ->from($salesTable, 'ss')
+            ->innerJoin('ss', $servicesTable, 's', 's.id = ss.service_id')
+            ->where('ss.id = :serviceSaleId')
+            ->andWhere('ss.buyer_id = :userId')
+            ->andWhere('ss.status = :status')
+            ->andWhere('ss.date_end >= :now')
+            ->andWhere('s.display_on_course_creation_page = 1')
+            ->andWhere('s.applies_to = :appliesTo')
+            ->andWhere('s.visibility = 1')
+            ->setMaxResults(1)
+            ->setParameter('serviceSaleId', $serviceSaleId)
+            ->setParameter('userId', $userId)
+            ->setParameter('status', self::SERVICE_STATUS_COMPLETED)
+            ->setParameter('now', $now)
+            ->setParameter('appliesTo', self::SERVICE_TYPE_USER)
+            ->executeQuery()
+            ->fetchAssociative()
+        ;
         if (!is_array($sale)) {
             return [
                 'valid' => false,
@@ -11767,22 +12908,29 @@ class BuyCoursesPlugin extends Plugin
         }
 
         $servicesSaleTable = Database::get_main_table(self::TABLE_SERVICES_SALE);
-        $now = Database::escape_string(api_get_utc_datetime());
 
-        $sql = "SELECT *
-            FROM $servicesSaleTable
-            WHERE buyer_id = $userId
-              AND service_id = $serviceId
-              AND status = ".self::SERVICE_STATUS_COMPLETED."
-              AND date_end >= '$now'
-            ORDER BY date_end DESC, id DESC";
-        $result = Database::query($sql);
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $rows = $qb->select('*')
+            ->from($servicesSaleTable)
+            ->where('buyer_id = :userId')
+            ->andWhere('service_id = :serviceId')
+            ->andWhere('status = :status')
+            ->andWhere('date_end >= :now')
+            ->orderBy('date_end', 'DESC')
+            ->addOrderBy('id', 'DESC')
+            ->setParameter('userId', $userId)
+            ->setParameter('serviceId', $serviceId)
+            ->setParameter('status', self::SERVICE_STATUS_COMPLETED)
+            ->setParameter('now', api_get_utc_datetime())
+            ->executeQuery()
+            ->fetchAllAssociative()
+        ;
 
         $bestSale = null;
         $bestRemaining = -1;
-        while ($row = Database::fetch_array($result, 'ASSOC')) {
+        foreach ($rows as $row) {
             $usedCourses = $this->countCoursesLinkedToServiceSale((int) $row['id']);
-            $remaining = $maxCourses <= 0 ? PHP_INT_MAX : max(0, $maxCourses - $usedCourses);
+            $remaining = $maxCourses <= 0 ? \PHP_INT_MAX : max(0, $maxCourses - $usedCourses);
 
             if ($remaining > $bestRemaining) {
                 $bestRemaining = $remaining;
@@ -11805,16 +12953,226 @@ class BuyCoursesPlugin extends Plugin
 
         $subscriptionCourseTable = Database::get_main_table(self::TABLE_SUBSCRIPTION_COURSE);
         $courseTable = Database::get_main_table(TABLE_MAIN_COURSE);
-        $sql = "SELECT COUNT(DISTINCT sc.course_id) AS total
-            FROM $subscriptionCourseTable sc
-            INNER JOIN $courseTable c ON c.id = sc.course_id
-            WHERE sc.service_sale_id = $serviceSaleId
-              AND sc.status <> 'deleted'
-              AND sc.deleted_at IS NULL";
-        $result = Database::query($sql);
-        $row = Database::fetch_array($result, 'ASSOC');
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $row = $qb->select('COUNT(DISTINCT sc.course_id) AS total')
+            ->from($subscriptionCourseTable, 'sc')
+            ->innerJoin('sc', $courseTable, 'c', 'c.id = sc.course_id AND c.deleted_at IS NULL')
+            ->where('sc.service_sale_id = :serviceSaleId')
+            ->andWhere("sc.status <> 'deleted'")
+            ->andWhere('sc.deleted_at IS NULL')
+            ->setParameter('serviceSaleId', $serviceSaleId)
+            ->executeQuery()
+            ->fetchAssociative()
+        ;
 
         return (int) ($row['total'] ?? 0);
+    }
+
+    /**
+     * Move courses from an expired service sale to another currently active sale
+     * of the same service, while respecting the per-sale course allowance.
+     *
+     * This prevents a course from being closed only because one duplicate/older
+     * subscription expired while another paid sale of the same service can still
+     * cover it. Courses that exceed the replacement sales' capacity stay linked
+     * to the expired sale and are handled by the normal expiry process.
+     */
+    public function reassignExpiredSubscriptionCoursesToActiveServiceSales(
+        int $expiredServiceSaleId,
+        bool $dryRun = false
+    ): array {
+        $expiredServiceSaleId = (int) $expiredServiceSaleId;
+        if ($expiredServiceSaleId <= 0 || !$this->hasSubscriptionCourseInfrastructure()) {
+            return ['found' => 0, 'reassigned' => 0, 'remaining' => 0, 'errors' => 0, 'reassigned_subscription_course_ids' => []];
+        }
+
+        $subscriptionCourseTable = Database::get_main_table(self::TABLE_SUBSCRIPTION_COURSE);
+        $serviceSaleTable = Database::get_main_table(self::TABLE_SERVICES_SALE);
+        $serviceRelExtraFieldTable = Database::get_main_table(self::TABLE_SERVICE_REL_EXTRA_FIELD);
+        $extraFieldTable = Database::get_main_table(TABLE_EXTRA_FIELD);
+        $now = api_get_utc_datetime();
+        $connection = Container::getEntityManager()->getConnection();
+
+        // Keep the recurring cron independent from UI/session language. getServiceSale()
+        // enriches the sale with translated benefit labels, which can fail in CLI when
+        // no user language is present. Only buyer/service IDs are needed here.
+        $sourceSale = $connection->createQueryBuilder()
+            ->select('buyer_id', 'service_id')
+            ->from($serviceSaleTable)
+            ->where('id = :expiredServiceSaleId')
+            ->setMaxResults(1)
+            ->setParameter('expiredServiceSaleId', $expiredServiceSaleId)
+            ->executeQuery()
+            ->fetchAssociative() ?: [];
+        $buyerId = (int) ($sourceSale['buyer_id'] ?? 0);
+        $serviceId = (int) ($sourceSale['service_id'] ?? 0);
+        if ($buyerId <= 0 || $serviceId <= 0) {
+            return ['found' => 0, 'reassigned' => 0, 'remaining' => 0, 'errors' => 1, 'reassigned_subscription_course_ids' => []];
+        }
+
+        $courseRows = Database::select(
+            'id, course_id, context_json',
+            $subscriptionCourseTable,
+            [
+                'where' => [
+                    "service_sale_id = ? AND status = 'active' AND deleted_at IS NULL" => $expiredServiceSaleId,
+                ],
+                'order' => 'id ASC',
+            ]
+        );
+        $found = count($courseRows);
+        if (0 === $found) {
+            return ['found' => 0, 'reassigned' => 0, 'remaining' => 0, 'errors' => 0, 'reassigned_subscription_course_ids' => []];
+        }
+
+        $replacementSales = [];
+        $replacementRows = $connection->createQueryBuilder()
+            ->select('id', 'date_start', 'date_end', 'recurring_profile_id', 'gateway_subscription_id')
+            ->from($serviceSaleTable)
+            ->where('buyer_id = :buyerId')
+            ->andWhere('service_id = :serviceId')
+            ->andWhere('status = :status')
+            ->andWhere('id <> :expiredServiceSaleId')
+            ->andWhere('(date_start IS NULL OR date_start <= :now)')
+            ->andWhere('date_end IS NOT NULL')
+            ->andWhere('date_end >= :now')
+            ->orderBy('date_end', 'DESC')
+            ->addOrderBy('id', 'DESC')
+            ->setParameter('buyerId', $buyerId)
+            ->setParameter('serviceId', $serviceId)
+            ->setParameter('status', self::SERVICE_STATUS_COMPLETED)
+            ->setParameter('expiredServiceSaleId', $expiredServiceSaleId)
+            ->setParameter('now', $now)
+            ->executeQuery()
+            ->fetchAllAssociative()
+        ;
+
+        foreach ($replacementRows as $row) {
+            $replacementSaleId = (int) ($row['id'] ?? 0);
+            if ($replacementSaleId <= 0) {
+                continue;
+            }
+
+            $row['used_courses'] = $this->countCoursesLinkedToServiceSale($replacementSaleId);
+            $replacementSales[] = $row;
+        }
+
+        if (empty($replacementSales)) {
+            return ['found' => $found, 'reassigned' => 0, 'remaining' => $found, 'errors' => 0, 'reassigned_subscription_course_ids' => []];
+        }
+
+        // Read only the numeric course allowance required by this cron. Avoid
+        // getServiceCourseCreationBenefitValues(), which also resolves translated
+        // labels and other UI-facing service data. Zero means unlimited.
+        $maxCourses = 0;
+        $benefitRow = $connection->createQueryBuilder()
+            ->select('rel.granted_value')
+            ->from($serviceRelExtraFieldTable, 'rel')
+            ->innerJoin('rel', $extraFieldTable, 'ef', 'ef.id = rel.extra_field_id')
+            ->where('rel.service_id = :serviceId')
+            ->andWhere('ef.variable = :variable')
+            ->andWhere('ef.item_type = :itemType')
+            ->setMaxResults(1)
+            ->setParameter('serviceId', $serviceId)
+            ->setParameter('variable', self::EXTRA_FIELD_MAX_COURSES)
+            ->setParameter('itemType', ExtraField::USER_FIELD_TYPE)
+            ->executeQuery()
+            ->fetchAssociative()
+        ;
+        if (false !== $benefitRow) {
+            $maxCourses = max(0, (int) ($benefitRow['granted_value'] ?? 0));
+        }
+
+        $reassigned = 0;
+        $errors = 0;
+        $reassignedSubscriptionCourseIds = [];
+        $reassignedAt = api_get_utc_datetime();
+
+        foreach ($courseRows as $courseRow) {
+            $selectedIndex = null;
+            $bestRemaining = -1;
+
+            foreach ($replacementSales as $index => $replacementSale) {
+                $usedCourses = max(0, (int) ($replacementSale['used_courses'] ?? 0));
+                $remainingSlots = $maxCourses <= 0 ? \PHP_INT_MAX : max(0, $maxCourses - $usedCourses);
+                if ($remainingSlots <= 0) {
+                    continue;
+                }
+
+                if ($remainingSlots > $bestRemaining) {
+                    $bestRemaining = $remainingSlots;
+                    $selectedIndex = $index;
+                }
+            }
+
+            if (null === $selectedIndex) {
+                break;
+            }
+
+            $replacementSale = $replacementSales[$selectedIndex];
+            $replacementSaleId = (int) ($replacementSale['id'] ?? 0);
+            $rowId = (int) ($courseRow['id'] ?? 0);
+            if ($replacementSaleId <= 0 || $rowId <= 0) {
+                ++$errors;
+
+                continue;
+            }
+
+            if (!$dryRun) {
+                $context = json_decode((string) ($courseRow['context_json'] ?? ''), true);
+                if (!is_array($context)) {
+                    $context = [];
+                }
+
+                $context = array_merge($context, [
+                    'service_sale_id' => $replacementSaleId,
+                    'service_id' => $serviceId,
+                    'date_start' => (string) ($replacementSale['date_start'] ?? ''),
+                    'date_end' => (string) ($replacementSale['date_end'] ?? ''),
+                    'recurring_profile_id' => (string) (
+                        $replacementSale['gateway_subscription_id']
+                        ?? $replacementSale['recurring_profile_id']
+                        ?? ''
+                    ),
+                    'status' => 'active',
+                    'reassigned_from_service_sale_id' => $expiredServiceSaleId,
+                    'reassigned_at' => $reassignedAt,
+                    'last_action' => 'reassigned',
+                ]);
+
+                if (false === Database::update(
+                    $subscriptionCourseTable,
+                    [
+                        'service_sale_id' => $replacementSaleId,
+                        'service_id' => $serviceId,
+                        'status' => 'active',
+                        'context_json' => json_encode($context, \JSON_UNESCAPED_UNICODE | \JSON_UNESCAPED_SLASHES),
+                        'updated_at' => $reassignedAt,
+                        'last_action' => 'reassigned',
+                    ],
+                    ['id = ?' => $rowId]
+                )) {
+                    ++$errors;
+
+                    continue;
+                }
+            }
+
+            $replacementSales[$selectedIndex]['used_courses'] = max(
+                0,
+                (int) ($replacementSales[$selectedIndex]['used_courses'] ?? 0)
+            ) + 1;
+            $reassignedSubscriptionCourseIds[] = $rowId;
+            ++$reassigned;
+        }
+
+        return [
+            'found' => $found,
+            'reassigned' => $reassigned,
+            'remaining' => max(0, $found - $reassigned),
+            'errors' => $errors,
+            'reassigned_subscription_course_ids' => $reassignedSubscriptionCourseIds,
+        ];
     }
 
     public function applyAiCourseFeatureSettingsToCourse(int $courseId, array $enabledFeatures): void
@@ -11826,18 +13184,24 @@ class BuyCoursesPlugin extends Plugin
 
         $enabledFeatures = $this->normalizeAiCourseFeatures($enabledFeatures);
         $table = Database::get_course_table(TABLE_COURSE_SETTING);
+        $em = Container::getEntityManager();
 
         foreach (array_keys($this->getAiCourseFeatureDefinitions()) as $feature) {
             $value = in_array($feature, $enabledFeatures, true) ? 'true' : 'false';
-            $featureEsc = Database::escape_string($feature);
-            $valueEsc = Database::escape_string($value);
-            $categoryEsc = Database::escape_string('ai_helpers');
 
-            $result = Database::query(
-                "SELECT 1 FROM $table WHERE c_id = $courseId AND variable = '$featureEsc' LIMIT 1"
-            );
+            $existing = $em->createQueryBuilder()
+                ->select('cs.iid')
+                ->from(CCourseSetting::class, 'cs')
+                ->where('cs.cId = :courseId')
+                ->andWhere('cs.variable = :variable')
+                ->setMaxResults(1)
+                ->setParameter('courseId', $courseId)
+                ->setParameter('variable', $feature)
+                ->getQuery()
+                ->getArrayResult()
+            ;
 
-            if (false !== $result && Database::num_rows($result) > 0) {
+            if (!empty($existing)) {
                 Database::update(
                     $table,
                     [
@@ -11852,40 +13216,23 @@ class BuyCoursesPlugin extends Plugin
                 continue;
             }
 
-            Database::query(
-                "INSERT INTO $table (c_id, title, variable, value, category) " .
-                "VALUES ($courseId, '', '$featureEsc', '$valueEsc', '$categoryEsc')"
-            );
+            $em->getConnection()->createQueryBuilder()
+                ->insert($table)
+                ->values([
+                    'c_id' => ':courseId',
+                    'title' => ':title',
+                    'variable' => ':variable',
+                    'value' => ':value',
+                    'category' => ':category',
+                ])
+                ->setParameter('courseId', $courseId)
+                ->setParameter('title', '')
+                ->setParameter('variable', $feature)
+                ->setParameter('value', $value)
+                ->setParameter('category', 'ai_helpers')
+                ->executeStatement()
+            ;
         }
-    }
-
-    /**
-     * Return all managed course IDs for a user.
-     */
-    public function getManagedCourseIdsByUser(int $userId): array
-    {
-        $userId = (int) $userId;
-
-        if ($userId <= 0) {
-            return [];
-        }
-
-        $table = Database::get_main_table(TABLE_MAIN_COURSE_USER);
-
-        $sql = "SELECT DISTINCT c_id
-            FROM $table
-            WHERE user_id = $userId
-              AND status = ".COURSEMANAGER."
-              AND relation_type <> ".COURSE_RELATION_TYPE_RRHH."
-            ORDER BY c_id ASC";
-        $result = Database::query($sql);
-
-        $ids = [];
-        while ($row = Database::fetch_array($result, 'ASSOC')) {
-            $ids[] = (int) $row['c_id'];
-        }
-
-        return $ids;
     }
 
     /**
@@ -11899,19 +13246,23 @@ class BuyCoursesPlugin extends Plugin
             return [];
         }
 
-        $table = Database::get_main_table(TABLE_MAIN_COURSE_USER);
-
-        $sql = "SELECT DISTINCT user_id
-            FROM $table
-            WHERE c_id = $courseId
-              AND status = ".COURSEMANAGER."
-              AND relation_type <> ".COURSE_RELATION_TYPE_RRHH."
-            ORDER BY user_id ASC";
-        $result = Database::query($sql);
+        $rows = Container::getEntityManager()->createQueryBuilder()
+            ->select('DISTINCT IDENTITY(cru.user) AS userId')
+            ->from(CourseRelUser::class, 'cru')
+            ->where('IDENTITY(cru.course) = :courseId')
+            ->andWhere('cru.status = :status')
+            ->andWhere('cru.relationType <> :hrm')
+            ->orderBy('IDENTITY(cru.user)', 'ASC')
+            ->setParameter('courseId', $courseId)
+            ->setParameter('status', COURSEMANAGER)
+            ->setParameter('hrm', COURSE_RELATION_TYPE_HRM)
+            ->getQuery()
+            ->getArrayResult()
+        ;
 
         $ids = [];
-        while ($row = Database::fetch_array($result, 'ASSOC')) {
-            $ids[] = (int) $row['user_id'];
+        foreach ($rows as $row) {
+            $ids[] = (int) $row['userId'];
         }
 
         return $ids;
@@ -11933,23 +13284,27 @@ class BuyCoursesPlugin extends Plugin
 
         $subscriptionCourseTable = Database::get_main_table(self::TABLE_SUBSCRIPTION_COURSE);
         $serviceSaleTable = Database::get_main_table(self::TABLE_SERVICES_SALE);
-        $now = Database::escape_string(api_get_utc_datetime());
 
-        $sql = "SELECT 1
-            FROM $subscriptionCourseTable sc
-            INNER JOIN $serviceSaleTable ss ON ss.id = sc.service_sale_id
-            WHERE sc.course_id = $courseId
-              AND sc.status = 'active'
-              AND sc.deleted_at IS NULL
-              AND ss.status = ".self::SERVICE_STATUS_COMPLETED."
-              AND (ss.date_start IS NULL OR ss.date_start <= '$now')
-              AND ss.date_end IS NOT NULL
-              AND ss.date_end >= '$now'
-            LIMIT 1";
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $found = $qb->select('1')
+            ->from($subscriptionCourseTable, 'sc')
+            ->innerJoin('sc', $serviceSaleTable, 'ss', 'ss.id = sc.service_sale_id')
+            ->where('sc.course_id = :courseId')
+            ->andWhere("sc.status = 'active'")
+            ->andWhere('sc.deleted_at IS NULL')
+            ->andWhere('ss.status = :status')
+            ->andWhere('(ss.date_start IS NULL OR ss.date_start <= :now)')
+            ->andWhere('ss.date_end IS NOT NULL')
+            ->andWhere('ss.date_end >= :now')
+            ->setMaxResults(1)
+            ->setParameter('courseId', $courseId)
+            ->setParameter('status', self::SERVICE_STATUS_COMPLETED)
+            ->setParameter('now', api_get_utc_datetime())
+            ->executeQuery()
+            ->fetchOne()
+        ;
 
-        $result = Database::query($sql);
-
-        return false !== $result && Database::num_rows($result) > 0;
+        return false !== $found;
     }
 
     public function hasActiveAiCourseFeature(int $courseId, string $feature): bool
@@ -11965,27 +13320,29 @@ class BuyCoursesPlugin extends Plugin
         $subscriptionCourseTable = Database::get_main_table(self::TABLE_SUBSCRIPTION_COURSE);
         $serviceSaleTable = Database::get_main_table(self::TABLE_SERVICES_SALE);
         $serviceTable = Database::get_main_table(self::TABLE_SERVICES);
-        $now = Database::escape_string(api_get_utc_datetime());
 
-        $sql = "SELECT sc.context_json, s.ai_course_features_json
-            FROM $subscriptionCourseTable sc
-            INNER JOIN $serviceSaleTable ss ON ss.id = sc.service_sale_id
-            INNER JOIN $serviceTable s ON s.id = sc.service_id
-            WHERE sc.course_id = $courseId
-              AND sc.status = 'active'
-              AND sc.deleted_at IS NULL
-              AND ss.status = ".self::SERVICE_STATUS_COMPLETED."
-              AND (ss.date_start IS NULL OR ss.date_start <= '$now')
-              AND ss.date_end IS NOT NULL
-              AND ss.date_end >= '$now'
-            ORDER BY ss.date_end DESC, sc.id DESC";
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $rows = $qb->select('sc.context_json', 's.ai_course_features_json')
+            ->from($subscriptionCourseTable, 'sc')
+            ->innerJoin('sc', $serviceSaleTable, 'ss', 'ss.id = sc.service_sale_id')
+            ->innerJoin('sc', $serviceTable, 's', 's.id = sc.service_id')
+            ->where('sc.course_id = :courseId')
+            ->andWhere("sc.status = 'active'")
+            ->andWhere('sc.deleted_at IS NULL')
+            ->andWhere('ss.status = :status')
+            ->andWhere('(ss.date_start IS NULL OR ss.date_start <= :now)')
+            ->andWhere('ss.date_end IS NOT NULL')
+            ->andWhere('ss.date_end >= :now')
+            ->orderBy('ss.date_end', 'DESC')
+            ->addOrderBy('sc.id', 'DESC')
+            ->setParameter('courseId', $courseId)
+            ->setParameter('status', self::SERVICE_STATUS_COMPLETED)
+            ->setParameter('now', api_get_utc_datetime())
+            ->executeQuery()
+            ->fetchAllAssociative()
+        ;
 
-        $result = Database::query($sql);
-        if (false === $result) {
-            return false;
-        }
-
-        while ($row = Database::fetch_array($result, 'ASSOC')) {
+        foreach ($rows as $row) {
             $context = json_decode((string) ($row['context_json'] ?? ''), true);
             $hasStoredFeatures = is_array($context) && array_key_exists('ai_features', $context);
             $activeFeatures = $hasStoredFeatures
@@ -12013,25 +13370,29 @@ class BuyCoursesPlugin extends Plugin
 
         $subscriptionCourseTable = Database::get_main_table(self::TABLE_SUBSCRIPTION_COURSE);
         $serviceSaleTable = Database::get_main_table(self::TABLE_SERVICES_SALE);
-        $now = Database::escape_string(api_get_utc_datetime());
 
-        $sql = "SELECT sc.context_json
-            FROM $subscriptionCourseTable sc
-            INNER JOIN $serviceSaleTable ss ON ss.id = sc.service_sale_id
-            WHERE sc.course_id = $courseId
-              AND sc.status = 'active'
-              AND ss.status = ".self::SERVICE_STATUS_COMPLETED."
-              AND ss.date_end IS NOT NULL
-              AND ss.date_end >= '$now'
-            ORDER BY ss.date_end DESC, sc.id DESC
-            LIMIT 1";
-
-        $result = Database::query($sql);
-        if (!$result || 0 === Database::num_rows($result)) {
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $row = $qb->select('sc.context_json')
+            ->from($subscriptionCourseTable, 'sc')
+            ->innerJoin('sc', $serviceSaleTable, 'ss', 'ss.id = sc.service_sale_id')
+            ->where('sc.course_id = :courseId')
+            ->andWhere("sc.status = 'active'")
+            ->andWhere('ss.status = :status')
+            ->andWhere('ss.date_end IS NOT NULL')
+            ->andWhere('ss.date_end >= :now')
+            ->orderBy('ss.date_end', 'DESC')
+            ->addOrderBy('sc.id', 'DESC')
+            ->setMaxResults(1)
+            ->setParameter('courseId', $courseId)
+            ->setParameter('status', self::SERVICE_STATUS_COMPLETED)
+            ->setParameter('now', api_get_utc_datetime())
+            ->executeQuery()
+            ->fetchAssociative()
+        ;
+        if (false === $row) {
             return null;
         }
 
-        $row = Database::fetch_array($result, 'ASSOC') ?: [];
         $context = json_decode((string) ($row['context_json'] ?? ''), true);
 
         if (!is_array($context)) {
@@ -12055,27 +13416,36 @@ class BuyCoursesPlugin extends Plugin
             return 0;
         }
 
-        $courseUserTable = Database::get_main_table(TABLE_MAIN_COURSE_USER);
-        $sessionCourseUserTable = Database::get_main_table(TABLE_MAIN_SESSION_COURSE_USER);
+        $em = Container::getEntityManager();
 
-        $sql = "SELECT COUNT(DISTINCT user_id) AS total
-            FROM (
-                SELECT user_id
-                FROM $courseUserTable
-                WHERE c_id = $courseId
-                  AND status = ".STUDENT."
-                  AND relation_type <> ".COURSE_RELATION_TYPE_RRHH."
-                UNION
-                SELECT user_id
-                FROM $sessionCourseUserTable
-                WHERE c_id = $courseId
-                  AND status = ".STUDENT."
-            ) subscribed_users";
+        // DQL has no UNION: the two lists of user ids are merged here.
+        $direct = $em->createQueryBuilder()
+            ->select('DISTINCT IDENTITY(cru.user) AS userId')
+            ->from(CourseRelUser::class, 'cru')
+            ->where('IDENTITY(cru.course) = :courseId')
+            ->andWhere('cru.status = :status')
+            ->andWhere('cru.relationType <> :hrm')
+            ->setParameter('courseId', $courseId)
+            ->setParameter('status', STUDENT)
+            ->setParameter('hrm', COURSE_RELATION_TYPE_HRM)
+            ->getQuery()
+            ->getArrayResult()
+        ;
+        $inSessions = $em->createQueryBuilder()
+            ->select('DISTINCT IDENTITY(srcru.user) AS userId')
+            ->from(SessionRelCourseRelUser::class, 'srcru')
+            ->where('IDENTITY(srcru.course) = :courseId')
+            ->andWhere('srcru.status = :status')
+            ->setParameter('courseId', $courseId)
+            ->setParameter('status', STUDENT)
+            ->getQuery()
+            ->getArrayResult()
+        ;
 
-        $result = Database::query($sql);
-        $row = Database::fetch_array($result, 'ASSOC') ?: [];
-
-        return (int) ($row['total'] ?? 0);
+        return count(array_unique(array_map('intval', array_merge(
+            array_column($direct, 'userId'),
+            array_column($inSessions, 'userId')
+        ))));
     }
 
     /**
@@ -12109,27 +13479,35 @@ class BuyCoursesPlugin extends Plugin
             return false;
         }
 
-        $idList = implode(',', $userIds);
-        $courseUserTable = Database::get_main_table(TABLE_MAIN_COURSE_USER);
-        $sessionCourseUserTable = Database::get_main_table(TABLE_MAIN_SESSION_COURSE_USER);
+        $em = Container::getEntityManager();
 
-        $sql = "SELECT COUNT(DISTINCT user_id) AS already
-            FROM (
-                SELECT user_id
-                FROM $courseUserTable
-                WHERE c_id = $courseId
-                  AND relation_type <> ".COURSE_RELATION_TYPE_RRHH."
-                  AND user_id IN ($idList)
-                UNION
-                SELECT user_id
-                FROM $sessionCourseUserTable
-                WHERE c_id = $courseId
-                  AND user_id IN ($idList)
-            ) existing_users";
-
-        $result = Database::query($sql);
-        $row = Database::fetch_array($result, 'ASSOC') ?: [];
-        $already = (int) ($row['already'] ?? 0);
+        // DQL has no UNION: the two lists of user ids are merged here.
+        $direct = $em->createQueryBuilder()
+            ->select('DISTINCT IDENTITY(cru.user) AS userId')
+            ->from(CourseRelUser::class, 'cru')
+            ->where('IDENTITY(cru.course) = :courseId')
+            ->andWhere('cru.relationType <> :hrm')
+            ->andWhere('IDENTITY(cru.user) IN (:userIds)')
+            ->setParameter('courseId', $courseId)
+            ->setParameter('hrm', COURSE_RELATION_TYPE_HRM)
+            ->setParameter('userIds', $userIds)
+            ->getQuery()
+            ->getArrayResult()
+        ;
+        $inSessions = $em->createQueryBuilder()
+            ->select('DISTINCT IDENTITY(srcru.user) AS userId')
+            ->from(SessionRelCourseRelUser::class, 'srcru')
+            ->where('IDENTITY(srcru.course) = :courseId')
+            ->andWhere('IDENTITY(srcru.user) IN (:userIds)')
+            ->setParameter('courseId', $courseId)
+            ->setParameter('userIds', $userIds)
+            ->getQuery()
+            ->getArrayResult()
+        ;
+        $already = count(array_unique(array_map('intval', array_merge(
+            array_column($direct, 'userId'),
+            array_column($inSessions, 'userId')
+        ))));
         $newCount = count($userIds) - $already;
 
         if ($newCount <= 0) {
@@ -12210,14 +13588,19 @@ class BuyCoursesPlugin extends Plugin
 
         $table = Database::get_main_table(self::TABLE_FROZEN_ENROLLMENT);
 
-        $sql = "SELECT id
-            FROM $table
-            WHERE course_id = $courseId
-              AND user_id = $userId
-            LIMIT 1";
-        $result = Database::query($sql);
+        $qb = Container::getEntityManager()->getConnection()->createQueryBuilder();
+        $id = $qb->select('id')
+            ->from($table)
+            ->where('course_id = :courseId')
+            ->andWhere('user_id = :userId')
+            ->setMaxResults(1)
+            ->setParameter('courseId', $courseId)
+            ->setParameter('userId', $userId)
+            ->executeQuery()
+            ->fetchOne()
+        ;
 
-        return $result && Database::num_rows($result) > 0;
+        return false !== $id;
     }
 
     /**
@@ -12232,202 +13615,11 @@ class BuyCoursesPlugin extends Plugin
         }
 
         $table = Database::get_main_table(self::TABLE_FROZEN_ENROLLMENT);
-        Database::query("DELETE FROM $table WHERE course_id = $courseId");
-    }
-
-    /**
-     * Freeze excess students for a course according to the given limit.
-     * Teachers are never frozen.
-     */
-    public function freezeExcessEnrollmentsForCourse(int $courseId, int $limit): void
-    {
-        $courseId = (int) $courseId;
-        $limit = (int) $limit;
-
-        if ($courseId <= 0 || !$this->hasFrozenEnrollmentInfrastructure()) {
-            return;
-        }
-
-        if ($limit <= 0) {
-            $this->clearFrozenEnrollmentsForCourse($courseId);
-
-            return;
-        }
-
-        $courseUserTable = Database::get_main_table(TABLE_MAIN_COURSE_USER);
-        $frozenTable = Database::get_main_table(self::TABLE_FROZEN_ENROLLMENT);
-
-        $sql = "SELECT user_id
-            FROM $courseUserTable
-            WHERE c_id = $courseId
-              AND status = ".STUDENT."
-              AND relation_type <> ".COURSE_RELATION_TYPE_RRHH."
-            ORDER BY user_id ASC";
-        $result = Database::query($sql);
-
-        $studentIds = [];
-        while ($row = Database::fetch_array($result, 'ASSOC')) {
-            $studentIds[] = (int) $row['user_id'];
-        }
-
-        $this->clearFrozenEnrollmentsForCourse($courseId);
-
-        if (count($studentIds) <= $limit) {
-            return;
-        }
-
-        $excessIds = array_slice($studentIds, $limit);
-
-        foreach ($excessIds as $studentId) {
-            Database::insert(
-                $frozenTable,
-                [
-                    'course_id' => $courseId,
-                    'user_id' => $studentId,
-                    'frozen_since' => api_get_utc_datetime(),
-                ]
-            );
-        }
-    }
-
-    /**
-     * Process all expired completed service sales.
-     */
-    public function processExpiredServiceBenefits(): int
-    {
-        if (!$this->hasPluginTable(self::TABLE_SERVICES_SALE)) {
-            return 0;
-        }
-
-        $table = Database::get_main_table(self::TABLE_SERVICES_SALE);
-        $now = Database::escape_string(api_get_utc_datetime());
-
-        $sql = "SELECT DISTINCT buyer_id
-            FROM $table
-            WHERE status = ".self::SERVICE_STATUS_COMPLETED."
-              AND date_end IS NOT NULL
-              AND date_end < '$now'";
-        $result = Database::query($sql);
-
-        $processedUsers = 0;
-
-        while ($row = Database::fetch_array($result, 'ASSOC')) {
-            $userId = (int) ($row['buyer_id'] ?? 0);
-
-            if ($userId <= 0) {
-                continue;
-            }
-
-            $this->processExpiredCourseCreationForUser($userId);
-            $this->processExpiredHostingLimitForUser($userId);
-            $this->processExpiredAiCourseFeaturesForUser($userId);
-
-            $processedUsers++;
-        }
-
-        return $processedUsers;
-    }
-
-    /**
-     * Close excess managed courses when the effective limit is exceeded.
-     */
-    private function processExpiredCourseCreationForUser(int $userId): void
-    {
-        $limit = $this->getEffectiveMaxCoursesLimitForUser($userId);
-
-        if ($limit <= 0) {
-            return;
-        }
-
-        $courseIds = $this->getManagedCourseIdsByUser($userId);
-
-        if (count($courseIds) <= $limit) {
-            return;
-        }
-
-        $excessCourseIds = array_slice($courseIds, $limit);
-        $courseTable = Database::get_main_table(TABLE_MAIN_COURSE);
-
-        foreach ($excessCourseIds as $courseId) {
-            Database::query(
-                "UPDATE $courseTable
-             SET visibility = 0
-             WHERE id = ".(int) $courseId
-            );
-        }
-    }
-
-    /**
-     * Freeze excess course students after a hosting benefit expires.
-     */
-    private function processExpiredHostingLimitForUser(int $userId): void
-    {
-        $courseIds = $this->getManagedCourseIdsByUser($userId);
-
-        foreach ($courseIds as $courseId) {
-            $limit = $this->getEffectiveUsersPerCourseLimitForCourse($courseId);
-            $this->freezeExcessEnrollmentsForCourse($courseId, $limit);
-        }
-    }
-
-    private function processExpiredAiCourseFeaturesForUser(int $userId): void
-    {
-        if ($userId <= 0 || !$this->hasSubscriptionCourseInfrastructure()) {
-            return;
-        }
-
-        $subscriptionCourseTable = Database::get_main_table(self::TABLE_SUBSCRIPTION_COURSE);
-        $serviceSaleTable = Database::get_main_table(self::TABLE_SERVICES_SALE);
-        $now = Database::escape_string(api_get_utc_datetime());
-
-        $sql = "SELECT sc.id, sc.course_id
-            FROM $subscriptionCourseTable sc
-            INNER JOIN $serviceSaleTable ss ON ss.id = sc.service_sale_id
-            WHERE sc.user_id = $userId
-              AND sc.status = 'active'
-              AND ss.status = ".self::SERVICE_STATUS_COMPLETED."
-              AND ss.date_end IS NOT NULL
-              AND ss.date_end < '$now'";
-
-        $result = Database::query($sql);
-        if (false === $result) {
-            return;
-        }
-
-        while ($row = Database::fetch_array($result, 'ASSOC')) {
-            $subscriptionCourseId = (int) ($row['id'] ?? 0);
-            $courseId = (int) ($row['course_id'] ?? 0);
-
-            if ($courseId <= 0) {
-                continue;
-            }
-
-            $this->applyAiCourseFeatureSettingsToCourse($courseId, []);
-
-            if ($subscriptionCourseId > 0) {
-                Database::update(
-                    $subscriptionCourseTable,
-                    [
-                        'updated_at' => api_get_utc_datetime(),
-                        'last_action' => 'ai_expired',
-                    ],
-                    ['id = ?' => $subscriptionCourseId]
-                );
-            }
-        }
-    }
-
-    private function shouldApplyCourseCreationLimitForUser(int $userId): bool
-    {
-        if ($userId <= 0) {
-            return false;
-        }
-
-        if (function_exists('api_is_platform_admin_by_id') && api_is_platform_admin_by_id($userId)) {
-            return false;
-        }
-
-        return true;
+        Container::getEntityManager()->getConnection()->createQueryBuilder()
+            ->delete($table)
+            ->where('course_id = :courseId')
+            ->setParameter('courseId', $courseId)
+            ->executeStatement();
     }
 
     private function isPlatformAdminUser(int $userId): bool
@@ -12436,4 +13628,143 @@ class BuyCoursesPlugin extends Plugin
             && function_exists('api_is_platform_admin_by_id')
             && api_is_platform_admin_by_id($userId);
     }
+    public function getPurchaseReminderHelper(): BuyCoursesPurchaseReminderHelper
+    {
+        return Container::$container->get(BuyCoursesPurchaseReminderHelper::class);
+    }
+
+    public function performActionsAfterConfigure()
+    {
+        if (true === $this->get('purchase_reminders_enable') || 'true' === $this->get('purchase_reminders_enable')) {
+            $this->ensurePurchaseReminderInfrastructure();
+            $this->getPurchaseReminderHelper()->rememberActivationTimestamp();
+        }
+
+        return $this;
+    }
+
+    public function getSettingsForm()
+    {
+        $form = parent::getSettingsForm();
+        if ($this->getPurchaseReminderHelper()->cronIsStale()) {
+            $form->addHtml(
+                Display::return_message(
+                    sprintf(
+                        $this->get_lang('PurchaseRemindersCronMissing'),
+                        'php bin/console buycourses:send-purchase-reminders'
+                    ),
+                    'warning',
+                    false
+                )
+            );
+        }
+
+        return $form;
+    }
+
+    public function ensurePurchaseReminderInfrastructure(): void
+    {
+        $reminderTable = Database::get_main_table(self::TABLE_REMINDER);
+        Database::query("CREATE TABLE IF NOT EXISTS $reminderTable (
+            id int unsigned NOT NULL AUTO_INCREMENT,
+            days_after int unsigned NOT NULL,
+            subject longtext NOT NULL,
+            body longtext NOT NULL,
+            discount_type int unsigned DEFAULT NULL,
+            discount_amount decimal(10,2) DEFAULT NULL,
+            discount_valid_days int unsigned DEFAULT NULL,
+            active tinyint(1) NOT NULL DEFAULT 1,
+            created_at datetime NOT NULL,
+            updated_at datetime NOT NULL,
+            PRIMARY KEY (id),
+            KEY idx_buycourses_reminder_days (days_after),
+            KEY idx_buycourses_reminder_active (active)
+        )");
+
+        $itemTable = Database::get_main_table(self::TABLE_REMINDER_ITEM);
+        Database::query("CREATE TABLE IF NOT EXISTS $itemTable (
+            id int unsigned NOT NULL AUTO_INCREMENT,
+            reminder_id int unsigned NOT NULL,
+            product_type int unsigned NOT NULL,
+            product_id int unsigned NOT NULL,
+            PRIMARY KEY (id),
+            UNIQUE KEY uniq_buycourses_reminder_item (reminder_id, product_type, product_id),
+            KEY idx_buycourses_reminder_item_product (product_type, product_id)
+        )");
+
+        $sentTable = Database::get_main_table(self::TABLE_REMINDER_SENT);
+        Database::query("CREATE TABLE IF NOT EXISTS $sentTable (
+            id int unsigned NOT NULL AUTO_INCREMENT,
+            reminder_id int unsigned NOT NULL,
+            sale_kind varchar(16) NOT NULL,
+            sale_id int unsigned NOT NULL,
+            coupon_id int unsigned DEFAULT NULL,
+            sent_at datetime NOT NULL,
+            PRIMARY KEY (id),
+            UNIQUE KEY uniq_buycourses_reminder_sent (reminder_id, sale_kind, sale_id),
+            KEY idx_buycourses_reminder_sent_sale (sale_kind, sale_id)
+        )");
+
+        $couponTable = Database::get_main_table(self::TABLE_COUPON);
+        $restrictedColumns = [
+            'restricted_user_id' => 'INT UNSIGNED DEFAULT NULL',
+            'restricted_sale_kind' => 'VARCHAR(16) DEFAULT NULL',
+            'restricted_sale_id' => 'INT UNSIGNED DEFAULT NULL',
+        ];
+        foreach ($restrictedColumns as $field => $definition) {
+            $res = Database::query("SHOW COLUMNS FROM $couponTable WHERE Field = '$field'");
+            if (0 === Database::num_rows($res)) {
+                Database::query("ALTER TABLE $couponTable ADD $field $definition");
+            }
+        }
+        $indexRes = Database::query("SHOW INDEX FROM $couponTable WHERE Key_name = 'idx_buycourses_coupon_restricted_sale'");
+        if (0 === Database::num_rows($indexRes)) {
+            Database::query(
+                "ALTER TABLE $couponTable ADD INDEX idx_buycourses_coupon_restricted_sale (restricted_sale_kind, restricted_sale_id)"
+            );
+        }
+
+        $globalTable = Database::get_main_table(self::TABLE_GLOBAL_CONFIG);
+        foreach ([
+            'purchase_reminders_enabled_at' => 'DATETIME DEFAULT NULL',
+            'purchase_reminders_last_run_at' => 'DATETIME DEFAULT NULL',
+        ] as $field => $definition) {
+            $res = Database::query("SHOW COLUMNS FROM $globalTable WHERE Field = '$field'");
+            if (0 === Database::num_rows($res)) {
+                Database::query("ALTER TABLE $globalTable ADD $field $definition");
+            }
+        }
+    }
+
+    /**
+     * A reminder coupon can only be used by the buyer it was issued to.
+     */
+    public function couponIsAllowedForCurrentUser(array $coupon): bool
+    {
+        $restrictedUserId = (int) ($coupon['restricted_user_id'] ?? 0);
+        if ($restrictedUserId <= 0) {
+            return true;
+        }
+
+        $currentUserId = (int) api_get_user_id();
+
+        return $currentUserId > 0 && $currentUserId === $restrictedUserId;
+    }
+
+    /**
+     * @param mixed $coupon
+     */
+    private function rejectRestrictedCouponForCurrentUser($coupon): array
+    {
+        if (!is_array($coupon) || empty($coupon)) {
+            return [];
+        }
+
+        if ($this->couponIsAllowedForCurrentUser($coupon)) {
+            return $coupon;
+        }
+
+        return [];
+    }
+
 }

@@ -14,6 +14,7 @@ use Chamilo\CoreBundle\Entity\Session;
 $cidReset = true;
 
 require_once __DIR__.'/../../../main/inc/global.inc.php';
+require_once __DIR__.'/admin_token.lib.php';
 
 /**
  * Add classes to an element without removing existing ones.
@@ -440,7 +441,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 <tr class="align-middle">
                     <td class="px-4 py-4 text-sm font-medium text-gray-90">${safeDurationLabel}</td>
                     <td class="px-4 py-4 text-sm text-gray-90">${safePrice}</td>
-                    <td class="px-4 py-4 text-right">
+                    <td class="px-4 py-4 text-end">
                         <button
                             type="button"
                             class="inline-flex items-center justify-center gap-2 rounded-xl bg-danger px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:opacity-90 focus:outline-none focus:ring-2 focus:ring-danger/30 focus:ring-offset-2"
@@ -546,6 +547,9 @@ HTML;
 }
 
 api_protect_admin_script(true);
+
+// Every form of this page carries the token (CsrfProtectionListener does not cover legacy plugin pages).
+buycoursesRequireAdminTokenOnPost();
 
 $id = isset($_REQUEST['id']) ? (int) $_REQUEST['id'] : 0;
 $type = isset($_REQUEST['type']) ? (int) $_REQUEST['type'] : 0;
@@ -678,6 +682,7 @@ if (isset($_POST['tax_perc'])) {
 }
 
 $form = new FormValidator('add_subscription', 'post', api_get_self().'?'.$queryString);
+buycoursesAdminTokenField($form);
 
 $form->addElement(
     'number',
@@ -763,9 +768,9 @@ if ($hasFrequencies) {
                         <table class="min-w-full divide-y divide-gray-25">
                             <thead class="bg-gray-15">
                                 <tr>
-                                    <th class="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-gray-50">'.$plugin->get_lang('Duration').'</th>
-                                    <th class="px-4 py-3 text-left text-xs font-semibold uppercase tracking-wide text-gray-50">'.$plugin->get_lang('Price').'</th>
-                                    <th class="px-4 py-3 text-right text-xs font-semibold uppercase tracking-wide text-gray-50">'.$plugin->get_lang('Actions').'</th>
+                                    <th class="px-4 py-3 text-start text-xs font-semibold uppercase tracking-wide text-gray-50">'.$plugin->get_lang('Duration').'</th>
+                                    <th class="px-4 py-3 text-start text-xs font-semibold uppercase tracking-wide text-gray-50">'.$plugin->get_lang('Price').'</th>
+                                    <th class="px-4 py-3 text-end text-xs font-semibold uppercase tracking-wide text-gray-50">'.$plugin->get_lang('Actions').'</th>
                                 </tr>
                             </thead>
                             <tbody id="subscription-frequencies-body" class="divide-y divide-gray-25 bg-white">

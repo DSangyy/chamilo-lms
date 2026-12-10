@@ -20,6 +20,11 @@ $transferEnabled = 'true' === $plugin->get('transfer_enable');
 $culqiEnabled = 'true' === $plugin->get('culqi_enable');
 $tpvRedsysEnable = 'true' === $plugin->get('tpv_redsys_enable');
 $stripeEnable = 'true' === $plugin->get('stripe_enable');
+$btcpayEnable = 'true' === $plugin->get('btcpay_enable');
+if ($btcpayEnable) {
+    require_once __DIR__.'/btcpay_client.php';
+    $btcpayEnable = BuyCoursesBtcPayClient::isConfigured($plugin);
+}
 $tpvCecabankEnable = 'true' === $plugin->get('cecabank_enable');
 
 $registrationUrl = api_get_path(WEB_CODE_PATH).'auth/registration.php';
@@ -41,6 +46,7 @@ if (
     !$culqiEnabled &&
     !$tpvRedsysEnable &&
     !$stripeEnable &&
+    !$btcpayEnable &&
     !$tpvCecabankEnable
 ) {
     api_not_allowed(true);
@@ -82,13 +88,15 @@ if (isset($_REQUEST['c']) && '' !== trim((string) $_REQUEST['c'])) {
             $coupon = $plugin->getCoupon(
                 $couponId,
                 BuyCoursesPlugin::PRODUCT_TYPE_COURSE,
-                $productId
+                $productId,
+                true
             );
         } else {
             $coupon = $plugin->getCoupon(
                 $couponId,
                 BuyCoursesPlugin::PRODUCT_TYPE_SESSION,
-                $productId
+                $productId,
+                true
             );
         }
     }
@@ -96,6 +104,18 @@ if (isset($_REQUEST['c']) && '' !== trim((string) $_REQUEST['c'])) {
     if ($couponId > 0) {
         $queryString .= '&c='.$couponId;
     }
+}
+
+if (is_array($coupon) && !empty($coupon['restricted_sale_id'])) {
+    $kind = (string) ($coupon['restricted_sale_kind'] ?? 'sale');
+    header(
+        'Location: '.api_get_path(WEB_PLUGIN_PATH).'BuyCourses/src/purchase_reminder_link.php?'.http_build_query([
+            'k' => $kind,
+            's' => (int) $coupon['restricted_sale_id'],
+            'c' => (int) $coupon['id'],
+        ])
+    );
+    exit;
 }
 
 if (empty($currentUserId)) {
@@ -135,7 +155,7 @@ if ($form->validate()) {
     $paymentType = isset($formValues['payment_type']) ? (int) $formValues['payment_type'] : 0;
     $submittedCouponId = isset($formValues['c']) ? (int) $formValues['c'] : null;
 
-    if ($paymentType <= 0) {
+    if (!array_key_exists($paymentType, $plugin->getPaymentTypes(true, true))) {
         Display::addFlash(
             Display::return_message($plugin->get_lang('NeedToSelectPaymentType'), 'error', false)
         );
@@ -145,7 +165,7 @@ if ($form->validate()) {
 
     $vatErrors = $plugin->validateVatBuyerData($formValues);
 
-    if (!empty($vatErrors)) {
+    if (!$plugin->get('skip_buyer_taxinfo') && !empty($vatErrors)) {
         foreach ($vatErrors as $vatError) {
             Display::addFlash(
                 Display::return_message($vatError, 'error', false)
@@ -177,7 +197,7 @@ if ($form->validate()) {
     exit;
 }
 
-$paymentTypesOptions = $plugin->getPaymentTypes(true);
+$paymentTypesOptions = $plugin->getPaymentTypes(true, true);
 
 $count = count($paymentTypesOptions);
 if (0 === $count) {
@@ -200,36 +220,37 @@ if (0 === $count) {
     );
     $form->addRadio('payment_type', null, $paymentTypesOptions);
 }
+if (!$plugin->get('skip_buyer_taxinfo')) {
+    $form->addHtml(
+        '<div class="mt-6 rounded-2xl border border-gray-20 bg-white p-4 shadow-sm">' .
+        '<h3 class="mb-2 text-body-1 font-semibold text-gray-90">' . $plugin->get_lang('VATBuyerInformation') . '</h3>' .
+        '<p class="mb-4 text-body-2 text-gray-60">' . $plugin->get_lang('VATBuyerInformationHelp') . '</p>' .
+        '</div>'
+    );
 
-$form->addHtml(
-    '<div class="mt-6 rounded-2xl border border-gray-20 bg-white p-4 shadow-sm">'.
-    '<h3 class="mb-2 text-body-1 font-semibold text-gray-90">'.$plugin->get_lang('VATBuyerInformation').'</h3>'.
-    '<p class="mb-4 text-body-2 text-gray-60">'.$plugin->get_lang('VATBuyerInformationHelp').'</p>'.
-    '</div>'
-);
+    $form->addSelect(
+        'buyer_country',
+        $plugin->get_lang('BuyerCountry'),
+        $plugin->getVatCountryOptions()
+    );
+    $form->addText('buyer_postcode', $plugin->get_lang('BuyerPostcode'));
+    $form->addSelect(
+        'buyer_type',
+        $plugin->get_lang('BuyerType'),
+        [
+            'individual' => $plugin->get_lang('BuyerTypeIndividual'),
+            'business' => $plugin->get_lang('BuyerTypeBusiness'),
+        ]
+    );
+    $form->addText('buyer_vat_number', $plugin->get_lang('BuyerVatNumber'));
+    $form->addText('buyer_business_name', $plugin->get_lang('BuyerBusinessName'));
+    $form->addTextarea('buyer_business_address', $plugin->get_lang('BuyerBusinessAddress'));
+    $form->addCheckBox('invoice_requested', null, $plugin->get_lang('RequestVatInvoice'));
 
-$form->addSelect(
-    'buyer_country',
-    $plugin->get_lang('BuyerCountry'),
-    $plugin->getVatCountryOptions()
-);
-$form->addText('buyer_postcode', $plugin->get_lang('BuyerPostcode'));
-$form->addSelect(
-    'buyer_type',
-    $plugin->get_lang('BuyerType'),
-    [
-        'individual' => $plugin->get_lang('BuyerTypeIndividual'),
-        'business' => $plugin->get_lang('BuyerTypeBusiness'),
-    ]
-);
-$form->addText('buyer_vat_number', $plugin->get_lang('BuyerVatNumber'));
-$form->addText('buyer_business_name', $plugin->get_lang('BuyerBusinessName'));
-$form->addTextarea('buyer_business_address', $plugin->get_lang('BuyerBusinessAddress'));
-$form->addCheckBox('invoice_requested', null, $plugin->get_lang('RequestVatInvoice'));
-
-$form->setDefaults([
-    'buyer_type' => 'individual',
-]);
+    $form->setDefaults([
+        'buyer_type' => 'individual',
+    ]);
+}
 
 $form->addHidden('t', $productType);
 $form->addHidden('i', $productId);
@@ -308,9 +329,10 @@ $tpl->assign('form_coupon', $formCoupon->returnForm());
 $tpl->assign('form', $form->returnForm());
 
 if ($buyingCourse) {
-    $tpl->assign('course', $courseInfo);
+    // Avoid overriding the global `course` template variable used by the core layout.
+    $tpl->assign('buy_course', $courseInfo);
 } elseif ($buyingSession) {
-    $tpl->assign('session', $sessionInfo);
+    $tpl->assign('buy_session', $sessionInfo);
 }
 
 $content = $tpl->fetch('BuyCourses/view/process.tpl');

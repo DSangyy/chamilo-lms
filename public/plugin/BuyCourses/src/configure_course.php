@@ -15,6 +15,7 @@ use Chamilo\CoreBundle\Framework\Container;
 $cidReset = true;
 
 require_once '../config.php';
+require_once __DIR__.'/admin_token.lib.php';
 
 /**
  * Add classes to an element without removing existing ones.
@@ -350,6 +351,9 @@ function styleBuyCoursesFormHtml(string $html): string
 
 api_protect_admin_script();
 
+// Every form of this page carries the token (CsrfProtectionListener does not cover legacy plugin pages).
+buycoursesRequireAdminTokenOnPost();
+
 $id = isset($_REQUEST['id']) ? (int) $_REQUEST['id'] : 0;
 $type = isset($_REQUEST['type']) ? (int) $_REQUEST['type'] : 0;
 
@@ -442,6 +446,7 @@ if ($editingCourse) {
             'name' => $courseItem['course_title'],
             'visible' => $courseItem['visible'],
             'price' => $courseItem['price'],
+            'old_price' => $courseItem['old_price'],
             'tax_perc' => $courseItem['tax_perc'],
             'beneficiaries' => $defaultBeneficiaries,
         ];
@@ -453,6 +458,7 @@ if ($editingCourse) {
             'name' => $courseItem['course_title'],
             'visible' => false,
             'price' => 0,
+            'old_price' => 0,
             'tax_perc' => 0,
             'beneficiaries' => [],
         ];
@@ -575,6 +581,7 @@ if ('true' === $commissionsEnable) {
 $globalSettingsParams = $plugin->getGlobalParameters();
 
 $form = new FormValidator('beneficiaries');
+buycoursesAdminTokenField($form);
 $form->addText('product_type', $plugin->get_lang('ProductType'), false);
 $form->addText('name', get_lang('Name'), false);
 $form->addCheckBox(
@@ -586,6 +593,12 @@ $form->addElement(
     'number',
     'price',
     [$plugin->get_lang('Price'), null, $currencyIso],
+    ['step' => 0.01]
+);
+$form->addElement(
+    'number',
+    'old_price',
+    [$plugin->get_lang('OldPrice'), null, $currencyIso],
     ['step' => 0.01]
 );
 $form->addElement(
@@ -657,6 +670,7 @@ if ($form->validate()) {
             $plugin->updateItem(
                 [
                     'price' => (float) $formValues['price'],
+                    'old_price' => (float) $formValues['old_price'],
                     'tax_perc' => $taxPerc,
                 ],
                 $id,
@@ -668,6 +682,7 @@ if ($form->validate()) {
                 'product_type' => $type,
                 'product_id' => $id,
                 'price' => (float) $_POST['price'],
+                'old_price' => (float) $_POST['old_price'],
                 'tax_perc' => $taxPerc,
             ]);
             $productItem['id'] = $itemId;
