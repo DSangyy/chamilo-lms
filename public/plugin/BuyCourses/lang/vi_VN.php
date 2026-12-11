@@ -804,3 +804,10 @@ $strings['ExportReportPreviewLimited'] = 'Chỉ hiển thị %s hàng đầu ti�
 $strings['ExportReportTotalAmount'] = 'Tổng số tiền';
 $strings['NoSalesFoundForExport'] = 'Không tìm thấy giao dịch bán nào cho bộ lọc xuất đã chọn.';
 $strings['GatewaySubscription'] = 'Đăng ký qua cổng thanh toán';
+
+$strings['BtcPayCheckoutError'] = 'Không thể bắt đầu thanh toán. Vui lòng liên hệ với quản trị viên nền tảng hoặc đặt hàng mới.';
+$strings['BtcPayPendingMessage'] = 'Thanh toán đang chờ xác nhận. Quyền truy cập sẽ được cấp sau khi Máy chủ QRPay xác nhận thanh toán.';
+$strings['BtcPayConfirmMessage'] = 'Xác nhận giao dịch mua này để mở trang thanh toán QRPay. Việc đăng ký của bạn sẽ chỉ được kích hoạt sau khi thanh toán hoàn tất.';
+$strings['BtcPayCompletedMessage'] = 'Thanh toán của bạn đã được xác nhận và giao dịch mua của bạn đã hoàn tất.';
+$strings['BtcPayExpiredMessage'] = 'Hóa đơn QRPay đã hết hạn mà không được thanh toán. Bạn có thể bắt đầu một giao dịch mua mới.';
+$strings['BtcPayNeedsReviewMessage'] = 'QRPay đã nhận được trạng thái thanh toán yêu cầu xem xét thủ công. Quyền truy cập chưa được cấp tự động. Vui lòng liên hệ với quản trị viên nền tảng trước khi thanh toán lại.';

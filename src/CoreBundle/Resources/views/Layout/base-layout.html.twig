@@ -34,5 +34,18 @@
 {% include "@ChamiloCore/Layout/cookie_banner.html.twig" %}
 
 {% include "@ChamiloCore/Layout/foot.html.twig" %}
+
+{% set user_roles = app.user ? app.user.roles : [] %}
+{% if 'ROLE_ADMIN' not in user_roles and 'ROLE_GLOBAL_ADMIN' not in user_roles and 'ROLE_TEACHER' not in user_roles %}
+    <script>
+      document.addEventListener('DOMContentLoaded', function () {
+        ['copy', 'cut', 'paste', 'contextmenu'].forEach(function (evt) {
+          document.addEventListener(evt, function (e) {
+            e.preventDefault();
+          }, true);
+        });
+      });
+    </script>
+{% endif %}
 </body>
 </html>

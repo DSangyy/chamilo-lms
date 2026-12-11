@@ -4649,7 +4649,7 @@ class BuyCoursesPlugin extends Plugin
             self::PAYMENT_TYPE_TPV_REDSYS => $this->get_lang('TpvPayment'),
             self::PAYMENT_TYPE_STRIPE => 'Stripe',
             self::PAYMENT_TYPE_TPV_CECABANK => $this->get_lang('TpvCecabank'),
-            self::PAYMENT_TYPE_BTCPAY => 'BTCPay Server',
+            self::PAYMENT_TYPE_BTCPAY => 'QRPay',
         ];
 
         if (!$onlyActive) {
