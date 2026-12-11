@@ -25,7 +25,7 @@ foreach ($pendingSales as $sale) {
     $plugin->cancelSale($sale['id']);
 }
 
-header('Location: '.api_get_path(WEB_PLUGIN_PATH).'BuyCourses/');
+header('Location: '.api_get_path(WEB_PLUGIN_PATH).'BuyCourses/index.php');
 exit;
 
 
